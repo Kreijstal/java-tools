@@ -6,7 +6,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {spawnSync} = require('child_process');
-const {decompileClassFile, assertNoFallback, _internals: {printCfgStateMachine}} = require('../src/decompiler/cfr');
+const {decompileClassFile, assertNoFallback, _internals: {
+  printCfgStateMachine, verifyLiteralBranchProof,
+}} = require('../src/decompiler/cfr');
 const {assembleJasminSource} = require('../src/utils/jasminAssembly');
 
 function run(command, args, directory) {
@@ -81,6 +83,35 @@ test('join targets retain alternate entries and a conditional tail remains condi
   ], [{kind: 'goto', target: 1}, {kind: 'cond', taken: 2, fall: 3},
     {kind: 'return'}, {kind: 'return'}]);
   behavior(tail, [[0, -11], [1, 11]], 1);
+});
+
+test('literal branch proofs preserve stack producers, shared targets and exception paths', () => {
+  for (const condition of ['true', 'false']) {
+    const [taken, fall] = condition === 'true' ? [2, 3] : [3, 2];
+    const term = {kind: 'cond', taken, fall};
+    const emit = machine([
+      [], ['result = new int[] {0, 7}[input];'], [],
+      ['return 30;'], ['return 40;'], ['return 50;'], ['return 60;'],
+    ], [{kind: 'cond', taken: 3, fall: 1}, term, {kind: 'cond', taken: 4, fall: 5},
+      ...Array.from({length: 4}, () => ({kind: 'return'}))],
+    [{start_pc: 10, end_pc: 30, handler_pc: 60, catch_type: 'java/lang/ArrayIndexOutOfBoundsException'}],
+    {0: 'input == -2', 1: condition, 2: 'result == 0'});
+    const render = (coalesce) => {
+      const {body, stats} = emit(coalesce);
+      assert.doesNotMatch(body, /if \((true|false)\)/);
+      assert.match(body, /case 3:/, 'the alternate entry keeps the shared target');
+      const proofSite = {blockId: 1, branchPc: 10, term, condition};
+      const [proof] = stats.literalBranchProofs;
+      assert.equal(stats.literalBranchProofs.length, 1);
+      assert(verifyLiteralBranchProof(proofSite, proof));
+      assert.equal(proof.target, 2);
+      assert(!verifyLiteralBranchProof(proofSite, {...proof, target: 3}));
+      assert(!verifyLiteralBranchProof(proofSite, {...proof, branchPc: 20}));
+      assert(!verifyLiteralBranchProof({...proofSite, condition: 'input == 0'}, proof));
+      return {body, stats};
+    };
+    behavior(render, [[-2, 30], [-1, 60], [0, 40], [1, 50]], 6);
+  }
 });
 
 test('loops retain their entry and side-effect order', () => {

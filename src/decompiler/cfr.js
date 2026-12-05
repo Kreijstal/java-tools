@@ -5319,6 +5319,8 @@ function decompileOwnedStructuredControlFlow(code, method, cls, localState, opti
         reason: stateMachineReason || 'state-machine fallback selected',
         dispatchStatesBefore: stateMachineStats.statesBefore,
         dispatchStatesAfter: stateMachineStats.statesAfter,
+        ...(stateMachineStats.literalBranchProofs?.length
+          ? {literalBranchProofs: stateMachineStats.literalBranchProofs} : {}),
       });
     }
     if (partitionOversizedMethod) {
@@ -5596,6 +5598,14 @@ function isAssignableExceptionType(thrownType, catchType, model) {
   return false;
 }
 
+function verifyLiteralBranchProof({blockId, branchPc, term, condition}, proof) {
+  if (term?.kind !== 'cond' || proof.blockId !== blockId || proof.branchPc !== branchPc
+    || proof.condition !== condition || proof.taken !== term.taken || proof.fall !== term.fall
+    || proof.target == null) return false;
+  return (condition === 'true' && proof.target === term.taken)
+    || (condition === 'false' && proof.target === term.fall);
+}
+
 function printCfgStateMachine(cfg, render, evaluate, codeItems, exceptionTable, declarations, returnType, configuration = {}) {
   const blockByPc = new Map();
   for (const block of cfg.blocks) {
@@ -5661,7 +5671,9 @@ function printCfgStateMachine(cfg, render, evaluate, codeItems, exceptionTable, 
     const resolved = resolve(target);
     return stateLeaders.get(resolved) ?? resolved;
   };
-  const dispatch = (blockId, inlineTarget = () => null) => {
+  const literalBranchProofs = [];
+  const dispatch = (block, inlineTarget = () => null) => {
+    const blockId = block.id;
     const term = cfg.term[blockId];
     if (!term || term.kind === 'return') return [];
     if (term.kind === 'goto' || term.kind === 'fall') {
@@ -5673,18 +5685,31 @@ function printCfgStateMachine(cfg, render, evaluate, codeItems, exceptionTable, 
       return [`statePc = ${stateTarget(term.target)};`, 'continue stateLoop;'];
     }
     if (term.kind === 'cond') {
+      const condition = render.cond(blockId);
+      if (condition === 'true' || condition === 'false') {
+        const branchPc = codeItems[block.insns.at(-1)]?.pc ?? null;
+        const target = condition === 'true' ? term.taken : term.fall;
+        const proof = {blockId, branchPc, condition, taken: term.taken, fall: term.fall, target};
+        if (verifyLiteralBranchProof({blockId, branchPc, term, condition}, proof)) {
+          // Fold only the rendered terminator. The block's evaluation and
+          // handlers stay in place, and the original graph can still dispatch
+          // to the other target through an independent edge.
+          literalBranchProofs.push(proof);
+          return inlineTarget(target) || [`statePc = ${stateTarget(target)};`, 'continue stateLoop;'];
+        }
+      }
       const taken = term.taken == null ? -1 : stateTarget(term.taken);
       const fall = term.fall == null ? -1 : stateTarget(term.fall);
       const takenBody = inlineTarget(term.taken);
       const fallBody = inlineTarget(term.fall);
       if (takenBody || fallBody) {
-        return [`if (${render.cond(blockId)}) {`,
+        return [`if (${condition}) {`,
           ...(takenBody || [`statePc = ${taken};`, 'continue stateLoop;']).map((line) => `    ${line}`),
           '} else {',
           ...(fallBody || [`statePc = ${fall};`, 'continue stateLoop;']).map((line) => `    ${line}`), '}'];
       }
       return [
-        `if (${render.cond(blockId)}) {`,
+        `if (${condition}) {`,
         `    statePc = ${taken};`,
         '} else {',
         `    statePc = ${fall};`,
@@ -5846,7 +5871,7 @@ function printCfgStateMachine(cfg, render, evaluate, codeItems, exceptionTable, 
   }
   const renderChain = (chain) => {
     const tail = chain[chain.length - 1];
-    const terminal = dispatch(tail.id, (target) => {
+    const terminal = dispatch(tail, (target) => {
       const child = chainById.get(stateTarget(target));
       if (!child || !inlineChildren.get(tail.id)?.has(child[0].id)) return null;
       return [`/* Inlined CFG state: ${child[0].id}. */`, '{',
@@ -5869,6 +5894,7 @@ function printCfgStateMachine(cfg, render, evaluate, codeItems, exceptionTable, 
   if (configuration.stats) {
     configuration.stats.statesBefore = activeBlocks.length;
     configuration.stats.statesAfter = renderedBlocks.length;
+    configuration.stats.literalBranchProofs = literalBranchProofs;
   }
   declarations.push('int statePc = ' + entryState + ';');
   if (renderedBlocks.some((item) => item.handlers.length)) declarations.push('Throwable caughtException = null;');
@@ -11571,6 +11597,7 @@ module.exports = {
     rewriteWhileLoopsAsFor,
     rewriteWhileAsFor,
     printCfgStateMachine,
+    verifyLiteralBranchProof,
     intArgumentBridgeForCall,
   },
 };
