@@ -1491,4 +1491,5 @@ function analyzeConstantCfg(cfg, options = {}) {
 module.exports = {
   analyzeConstantCfg,
   constantFoldCfg,
+  parseIntConstant,
 };

@@ -251,7 +251,7 @@ function prepareInstructions(codeItems) {
       return null;
     }
 
-    instructions.push({ normalized, original: item.instruction });
+    instructions.push({ normalized, original: item.instruction, offset: item.pc });
   }
 
   return { instructions, labels };
@@ -515,7 +515,8 @@ function runFrame(methodInfo, frame, state, methods, purity, callStack) {
       return { status: 'limited', reason: state.bailReason || 'instructionLimit' };
     }
 
-    const { normalized, original } = instructions[pc];
+    const { normalized, original, offset } = instructions[pc];
+    if (state.trace) state.trace.push(offset ?? pc);
     const op = normalized.op;
 
     switch (op) {
@@ -896,7 +897,38 @@ function createStaticInvokeEvaluator(program, options = {}) {
   };
 }
 
+// This proves a return along a single primitive path for concrete arguments.
+// The caller must retain the invocation, including class initialization.
+function proveStaticBooleanReturn(method, args) {
+  if (!method?.flags?.includes('static') || !/^\([ZBCSI]*\)Z$/.test(method.descriptor)) return null;
+  const parameterTypes = method.descriptor.slice(1, -2);
+  const ranges = {Z: [0, 1], B: [-128, 127], C: [0, 65535], S: [-32768, 32767], I: [-2147483648, 2147483647]};
+  if (args.length !== parameterTypes.length
+    || args.some((arg, index) => {
+      const [min, max] = ranges[parameterTypes[index]];
+      return !Number.isInteger(arg) || arg < min || arg > max;
+    })) return null;
+  const code = method.attributes.find(attr => attr.type === 'code')?.code;
+  // The supported primitive trace cannot throw a RuntimeException. Broader
+  // handlers can redirect other JVM failures into a different normal return.
+  if (code?.exceptionTable?.some(handler => handler.catch_type !== 'java/lang/RuntimeException')) return null;
+  const prepared = prepareInstructions(code?.codeItems);
+  if (!prepared) return null;
+  const layout = parseMethodLayout(method.descriptor);
+  const methodInfo = {...prepared, argTypes: layout.args, returnType: layout.returnType};
+  const state = createEvaluationState({maxInstructions: 128, maxTrackedValues: 256});
+  state.trace = [];
+  const frame = createFrame(methodInfo, args, state);
+  if (!frame) return null;
+  // An empty method map refuses any nested invocation. Unsupported effects and
+  // throwing arithmetic likewise stop evaluation before reaching a return.
+  const result = runFrame(methodInfo, frame, state, new Map(), null, []);
+  if (result.status !== 'ok' || (result.value !== 0 && result.value !== 1)) return null;
+  return {value: result.value, trace: state.trace};
+}
+
 module.exports = {
   createStaticInvokeEvaluator,
+  proveStaticBooleanReturn,
 };
 
