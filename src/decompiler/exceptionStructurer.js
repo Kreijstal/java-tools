@@ -1702,6 +1702,7 @@ module.exports = {
   splitIrreducibleTerms,
   verifyRegionExitContracts,
   verifyRegionFlowContracts,
+  canThrowSynchronously: canThrow,
   // exposed for tests
   normalizeTable,
   renderCatchType,

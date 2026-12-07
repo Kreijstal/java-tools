@@ -11582,6 +11582,7 @@ module.exports = {
     isBracketBalanced,
     dropUnthrowableProtectedRows,
     isCheckedThrow,
+    isAssignableExceptionType,
     isSourceReferenceTypeAssignable,
     removeImpossibleCheckedCatchBlocks,
     requireRenderedTypeImport,

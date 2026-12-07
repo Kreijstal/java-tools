@@ -42,8 +42,11 @@ function defaultClassOutputPath(inputPath) {
 }
 
 function parseClassFile(classFilePath) {
-  const classBytes = fs.readFileSync(classFilePath);
-  const parsed = getAST(new Uint8Array(classBytes));
+  return parseClassBytes(fs.readFileSync(classFilePath));
+}
+
+function parseClassBytes(classBytes) {
+  const parsed = getAST(classBytes);
   const astRoot = convertJson(parsed.ast, parsed.constantPool);
   return {
     astRoot,
@@ -74,6 +77,7 @@ module.exports = {
   assembleJasminSource,
   assembleJasminFile,
   assembleJasminFixture,
+  parseClassBytes,
   parseClassFile,
   disassembleClassFile,
 };
