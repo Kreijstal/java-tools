@@ -137,6 +137,17 @@ npm run cfr -- --outputdir /tmp/decompiled sources/VerySimple.class
 
 `npm run cfr` uses `src/decompiler/cfr.js`, so it does not require `CFR.jar` or a Java process. The CFR fixture tests under `test/fixtures/cfr` assemble bytecode with the repo-native Jasmin assembler and compare the JavaScript decompiler against ported CFR expected-output bodies.
 
+After decompiling a complete Java source set, you can remove redundant
+`if (false) throw (Type) null;` statements from the start of `try` bodies.
+The cleanup compiles the original and candidate trees with `javac -g:none`
+and writes the cleaned Java to a new directory only after comparing every
+class file byte for byte. It keeps placeholders that the compiler still needs.
+Use the same JDK release and dependency classpath for each run.
+
+```bash
+node scripts/remove-checked-catch-anchors.js decompiled cleaned --release 8 --classpath stubs.jar > catch-anchor-proof.json
+```
+
 #### Provably goto-free structurer
 
 `src/decompiler/structurer.js` turns any **reducible** control-flow graph into a
