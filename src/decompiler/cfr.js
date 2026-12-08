@@ -17,6 +17,7 @@ const {
   buildCfgFromCode, printTree, structuredStatements, emitStatements, hasUnreachableStatement,
 } = require('./structurer');
 const { structureMethod } = require('./exceptionStructurer');
+const { exceptionSuperType, isAssignableExceptionType } = require('./exceptionHierarchy');
 const { mergeDuplicateLoopIncrementTails } = require('./loopTailMerge');
 const {recoverPreloadedLoopEntries} = require('./preloadedLoopEntryRecovery');
 const {removeUnreachableControlTransfers} = require('./unreachableTransferCleanup');
@@ -24,6 +25,7 @@ const { partitionStructuredVoidBody } = require('./structuredMethodPartition');
 const {splitPrimitiveLocalLifetimes, splitNestedPrimitiveLocalLifetimes, splitReferenceLocalLifetimes, splitNestedReferenceLocalLifetimes, splitInitializedPrimitiveLocalLifetimes, splitNestedInitializedPrimitiveLocalLifetimes, splitArrayDimensionPrimitiveLocalLifetimes, splitConditionalPrimitiveLocalLifetimes} = require('./primitiveLocalLifetimeRecovery');
 const {foldLoopFrameCompletion, shareDynamicGuardedTails, foldLeadingLoopExitWork, simplifyNaturalLoopExitCaptures, foldGuardedFrameCompletion, compactLocalBooleanGuards, foldKnownBooleanAlternatives, simplifyNegatedEqualityValues, reindentStructuredSource, foldExhaustiveSwitchFrameExits, foldExhaustiveIfFrameExits, foldSwitchExitTails, foldSharedFrameExitGuards, foldSharedSwitchFrameExits, foldSharedLoopFrameExits, splitMultilineBlockHeaders, wrapLogicalConditionLines} = require('./javaAstEmitter');
 const { listRegionSplitCandidates, applyRegionSplit } = require('../passes/regionSplit');
+const { removeProvenDeadCatches } = require('../passes/catchRemovalProof');
 const { jreClassInfo, jreMethodCandidates } = require('../java-frontend/jreMetadata');
 const { JavaParser } = require('../java-frontend/parser');
 const { tokenizeJava } = require('../java-frontend/lexer');
@@ -1198,6 +1200,34 @@ function privateMethodHasIncompatibleSubclassDeclaration(cls, method, model) {
 }
 
 function formatMethod(cls, method, options = {}) {
+  const original = getCode(method);
+  const cleaned = removeProvenDeadCatches(original, options.exceptionModel);
+  // The try-with-resources recognizer uses the original exception-table shape
+  // to reconstruct close order and suppression in a Java try header.
+  if (cleaned !== original && !hasSuppressedExceptionCall(original)) {
+    const candidate = {...method, attributes: method.attributes.map(attribute =>
+      attribute.type === 'code' ? {...attribute, code: cleaned} : attribute)};
+    const diagnosticsMark = Array.isArray(options.diagnostics) ? options.diagnostics.length : null;
+    try {
+      return formatMethodWithCode(cls, candidate, options);
+    } catch (error) {
+      if (!(error instanceof DecompilationFallbackError)) throw error;
+      if (diagnosticsMark !== null) options.diagnostics.length = diagnosticsMark;
+    }
+  }
+  return formatMethodWithCode(cls, method, options);
+}
+
+function hasSuppressedExceptionCall(code) {
+  return code.codeItems.some(item => {
+    const instruction = getInstructionFromItem(item);
+    if (!INVOKE_OPS.has(instruction?.op)) return false;
+    try { return parseMemberRef(instruction.arg).name === 'addSuppressed'; }
+    catch { return false; }
+  });
+}
+
+function formatMethodWithCode(cls, method, options) {
   const profileMethod = process.env.CFR_JS_PROFILE_METHODS === '1';
   const methodProfileStarted = Date.now();
   if (profileMethod) console.error(`[cfr-method-start] ${cls.className}.${method.name}${method.descriptor}`);
@@ -1413,28 +1443,6 @@ const JDK_UNCHECKED_EXCEPTIONS = new Set([
   'java/util/ConcurrentModificationException', 'java/util/NoSuchElementException',
   'java/util/EmptyStackException',
 ]);
-
-// A few exception classes used by bytecode corpora are outside the lightweight
-// executable JRE shim. Keep their hierarchy here so catch reachability and
-// multi-catch legality do not depend on whether a runtime stub happens to exist.
-const JDK_EXCEPTION_SUPER = new Map([
-  ['java/io/IOException', 'java/lang/Exception'],
-  ['java/net/MalformedURLException', 'java/io/IOException'],
-  ['java/nio/channels/FileLockInterruptionException', 'java/io/IOException'],
-  ['java/lang/InterruptedException', 'java/lang/Exception'],
-  ['java/text/ParseException', 'java/lang/Exception'],
-  ['java/util/IllegalFormatException', 'java/lang/IllegalArgumentException'],
-  ['java/util/UnknownFormatFlagsException', 'java/util/IllegalFormatException'],
-  ['java/util/DuplicateFormatFlagsException', 'java/util/IllegalFormatException'],
-  ['java/nio/charset/UnsupportedCharsetException', 'java/lang/IllegalArgumentException'],
-]);
-
-function exceptionSuperType(type, model) {
-  return (model && model.superOf && model.superOf.get(type))
-    || JDK_EXCEPTION_SUPER.get(type)
-    || (jreClassInfo(type) && jreClassInfo(type).superName)
-    || null;
-}
 
 // A cross-class model of declared method throws + the class hierarchy, built once
 // per decompile run over all input classes. Lets a caller detect that a call
@@ -5585,17 +5593,6 @@ function collectStructuredBlocks(node, blocks) {
     collectStructuredBlocks(node.body, blocks);
     for (const item of node.catches || []) collectStructuredBlocks(item.body, blocks);
   }
-}
-
-function isAssignableExceptionType(thrownType, catchType, model) {
-  let current = thrownType;
-  const seen = new Set();
-  while (current && !seen.has(current)) {
-    if (current === catchType) return true;
-    seen.add(current);
-    current = exceptionSuperType(current, model);
-  }
-  return false;
 }
 
 function verifyLiteralBranchProof({blockId, branchPc, term, condition}, proof) {

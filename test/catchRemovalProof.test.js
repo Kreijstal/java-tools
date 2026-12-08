@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const {assembleJasminSource, parseClassFile} = require('../src/utils/jasminAssembly');
+const {decompileAstRoot} = require('../src/decompiler/cfr');
 const {collectCatchRemovalProofs} = require('../src/passes/catchRemovalProof');
 
 const source = `.version 49 0
@@ -98,7 +99,7 @@ const source = `.version 49 0
 .end class
 `;
 
-function compareNativeExecution(root, proofs) {
+function compareNativeExecution(root, proofs, astRoot) {
   const removed = new Map(proofs.map(proof => [proof.name, new Set(proof.removableRows.map(row => row.index))]));
   let method, row;
   const candidate = source.split('\n').filter(line => {
@@ -110,9 +111,19 @@ function compareNativeExecution(root, proofs) {
   }).join('\n');
   const candidatePath = path.join(root, 'candidate');
   const driverPath = path.join(root, 'driver');
+  const decompiledPath = path.join(root, 'decompiled');
   fs.mkdirSync(candidatePath);
   fs.mkdirSync(driverPath);
+  fs.mkdirSync(decompiledPath);
   assembleJasminSource(candidate, path.join(candidatePath, 'CatchProofFixture.class'));
+  const decompiled = path.join(decompiledPath, 'CatchProofFixture.java');
+  const [cls] = astRoot.classes;
+  // Compile the methods that exercised the removal. The remaining fixture
+  // methods intentionally use JVM-only checked-exception patterns.
+  const changedMethods = new Set(removed.keys());
+  const items = cls.items.filter(item => item.type !== 'method' || changedMethods.has(item.method.name));
+  fs.writeFileSync(decompiled, decompileAstRoot({classes: [{...cls, items}]}));
+  execFileSync('javac', ['--release', '8', '-d', decompiledPath, decompiled]);
   const driver = path.join(driverPath, 'Driver.java');
   fs.writeFileSync(driver, `public class Driver {
     public static void main(String[] args) {
@@ -121,14 +132,21 @@ function compareNativeExecution(root, proofs) {
       System.out.println(CatchProofFixture.shadowed(new java.io.IOException()));
       System.out.println(CatchProofFixture.shared(null));
       System.out.println(CatchProofFixture.normalEntry());
+      if (args.length == 0) return;
       System.out.println(CatchProofFixture.undeclared(new java.io.IOException()));
+      System.out.println(CatchProofFixture.resolvesClass("kept"));
+      try {
+        CatchProofFixture.resolvesClass(new Object());
+      } catch (ClassCastException expected) {
+        System.out.println("cast failed");
+      }
     }
   }`);
   execFileSync('javac', ['--release', '8', '-cp', root, '-d', driverPath, driver]);
-  for (const variant of [root, candidatePath]) {
-    assert.equal(execFileSync('java', ['-Xverify:all', '-cp', variant + path.delimiter + driverPath, 'Driver'],
-      {encoding: 'utf8'}), '7\n4\n4\n4\n4\n4\n');
-  }
+  const run = (variant, ...args) => execFileSync('java', ['-Xverify:all', '-cp', variant + path.delimiter + driverPath,
+    'Driver', ...args], {encoding: 'utf8'});
+  for (const variant of [root, candidatePath]) assert.equal(run(variant, 'full'), '7\n4\n4\n4\n4\n4\nkept\ncast failed\n');
+  assert.equal(run(decompiledPath), run(root));
 }
 
 test('proves disjoint and shadowed rows while preserving other handler entries', () => {
@@ -164,6 +182,17 @@ test('proves disjoint and shadowed rows while preserving other handler entries',
     const verify = spawnSync(process.execPath, [cli, root, '--verify', proofFile], {encoding: 'utf8'});
     assert.equal(verify.status, 1);
     assert.match(verify.stderr, /does not match replay/);
-    compareNativeExecution(root, proofs);
+    const java = decompileAstRoot(astRoot);
+    const methods = new Map([...java.matchAll(/static \S+ (\w+)\([^\n]*\) \{\n([\s\S]*?)\n    }/g)]
+      .map(([, name, body]) => [name, body]));
+    assert.doesNotMatch(methods.get('read'), /IOException|return 3;/);
+    assert.match(methods.get('read'), /catch \([^)]*RuntimeException/);
+    assert.doesNotMatch(methods.get('shadowed'), /IOException|return 3;/);
+    assert.match(methods.get('shadowed'), /catch \(Exception|instanceof Exception/);
+    assert.match(methods.get('shared'), /catch \((?:java\.lang\.)?Throwable/);
+    assert.match(methods.get('normalEntry'), /return 4;/);
+    assert.match(methods.get('undeclared'), /catch \((?:java\.io\.)?IOException/);
+    assert.match(methods.get('resolvesClass'), /catch \((?:java\.io\.)?IOException/);
+    compareNativeExecution(root, proofs, astRoot);
   } finally { fs.rmSync(root, {recursive: true, force: true}); }
 });

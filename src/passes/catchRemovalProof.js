@@ -2,7 +2,7 @@
 
 const {buildCfgFromCode} = require('../decompiler/structurer');
 const {canThrowSynchronously} = require('../decompiler/exceptionStructurer');
-const {_internals: {isAssignableExceptionType}} = require('../decompiler/cfr');
+const {isAssignableExceptionType} = require('../decompiler/exceptionHierarchy');
 const {normalizeInstruction} = require('../utils/instructionUtils');
 
 const ERROR = 'java/lang/Error';
@@ -52,30 +52,68 @@ function proveRows(rows, instructions, model) {
   return proofs;
 }
 
-function unreachableHandlerEntries(code, rows, proofs) {
+function handlerReachability(code, rows, proofs) {
   if (code.codeItems.some(({instruction}) =>
-    ['jsr', 'jsr_w', 'ret'].includes(normalizeInstruction(instruction)?.op))) return [];
+    ['jsr', 'jsr_w', 'ret'].includes(normalizeInstruction(instruction)?.op))) return null;
   const cfg = buildCfgFromCode(code.codeItems, [], rows.map(row => row.handlerPc));
   const byPc = new Map(cfg.blocks.map(block => [code.codeItems[block.insns[0]].pc, block.id]));
   // A missing CFG target invalidates the reachability proof.
   if (cfg.term.some(term => (term.kind === 'goto' || term.kind === 'fall') && term.target == null
     || term.kind === 'cond' && (term.taken == null || term.fall == null)
-    || term.kind === 'switch' && (term.default == null || term.cases.some(entry => entry.target == null)))) return [];
+    || term.kind === 'switch' && (term.default == null || term.cases.some(entry => entry.target == null)))) return null;
   const removed = new Set(proofs.map(proof => proof.index));
   const retained = rows.filter((_, index) => !removed.has(index));
   // Even an unproved handler with a dead protected range is treated as an
   // entry. This over-approximates reachability without discarding its code.
-  const pending = [cfg.entry, ...retained.map(row => byPc.get(row.handlerPc))];
-  if (pending.includes(undefined)) return [];
-  const reachable = new Set();
-  while (pending.length) {
-    const id = pending.pop();
-    if (reachable.has(id)) continue;
-    reachable.add(id);
-    pending.push(...cfg.succ[id]);
+  const liveRoots = [cfg.entry, ...retained.map(row => byPc.get(row.handlerPc))];
+  if (liveRoots.includes(undefined)) return null;
+  function visit(roots, excluded = new Set()) {
+    const pending = [...roots];
+    const visited = new Set();
+    while (pending.length) {
+      const id = pending.pop();
+      if (visited.has(id) || excluded.has(id)) continue;
+      visited.add(id);
+      pending.push(...cfg.succ[id]);
+    }
+    return visited;
   }
-  return [...new Set(proofs.map(proof => proof.handlerPc))]
+  const reachable = visit(liveRoots);
+  const unreachableHandlerPcs = [...new Set(proofs.map(proof => proof.handlerPc))]
     .filter(pc => byPc.has(pc) && !reachable.has(byPc.get(pc)));
+  const deadBlocks = visit(unreachableHandlerPcs.map(pc => byPc.get(pc)), reachable);
+  return {unreachableHandlerPcs, deadInstructions: [...deadBlocks].flatMap(id => cfg.blocks[id].insns)};
+}
+
+function analyzeCode(code, model) {
+  if (!code?.exceptionTable?.length) return null;
+  const instructions = code.codeItems.filter(item => item.instruction)
+    .map(item => ({pc: item.pc, op: normalizeInstruction(item.instruction)?.op}));
+  if (instructions.some(({pc, op}, i) =>
+    !Number.isInteger(pc) || !op || (i > 0 && pc <= instructions[i - 1].pc))) return null;
+  const pcs = new Set(instructions.map(item => item.pc));
+  const rows = code.exceptionTable.map(entry => ({
+    startPc: entry.start_pc, endPc: entry.end_pc, handlerPc: entry.handler_pc,
+    catchType: entry.catch_type === 0 || entry.catch_type === 'any' ? null : entry.catch_type,
+  }));
+  if (rows.some(row => !pcs.has(row.startPc) || !pcs.has(row.handlerPc)
+    || !Number.isInteger(row.endPc) || row.endPc <= row.startPc
+    || (row.catchType !== null && typeof row.catchType !== 'string'))) return null;
+  const removableRows = proveRows(rows, instructions, model);
+  if (!removableRows.length) return null;
+  return {removableRows, reachability: handlerReachability(code, rows, removableRows)};
+}
+
+function removeProvenDeadCatches(code, model) {
+  const proof = analyzeCode(code, model);
+  if (!proof?.reachability) return code;
+  const removedRows = new Set(proof.removableRows.map(row => row.index));
+  // Later structuring can retarget branches in place. Keep its working copy
+  // independent so a failed reconstruction can retry the original method.
+  const codeItems = structuredClone(code.codeItems);
+  for (const index of proof.reachability.deadInstructions) codeItems[index].instruction = 'nop';
+  const exceptionTable = code.exceptionTable.filter((_, index) => !removedRows.has(index));
+  return {...code, codeItems, exceptionTable};
 }
 
 function collectCatchRemovalProofs(program) {
@@ -92,26 +130,13 @@ function collectCatchRemovalProofs(program) {
       if (item.type !== 'method') continue;
       const {name, descriptor, attributes} = item.method;
       const code = attributes.find(attr => attr.type === 'code')?.code;
-      if (!code?.exceptionTable?.length) continue;
-      const instructions = code.codeItems.filter(item => item.instruction)
-        .map(item => ({pc: item.pc, op: normalizeInstruction(item.instruction)?.op}));
-      if (instructions.some(({pc, op}, i) =>
-        !Number.isInteger(pc) || !op || (i > 0 && pc <= instructions[i - 1].pc))) continue;
-      const pcs = new Set(instructions.map(item => item.pc));
-      const rows = code.exceptionTable.map(entry => ({
-        startPc: entry.start_pc, endPc: entry.end_pc, handlerPc: entry.handler_pc,
-        catchType: entry.catch_type === 0 || entry.catch_type === 'any' ? null : entry.catch_type,
-      }));
-      if (rows.some(row => !pcs.has(row.startPc) || !pcs.has(row.handlerPc)
-        || !Number.isInteger(row.endPc) || row.endPc <= row.startPc
-        || (row.catchType !== null && typeof row.catchType !== 'string'))) continue;
-      const removableRows = proveRows(rows, instructions, model);
-      if (!removableRows.length) continue;
-      proofs.push({owner: cls.className, name, descriptor, removableRows,
-        unreachableHandlerPcs: unreachableHandlerEntries(code, rows, removableRows)});
+      const proof = analyzeCode(code, model);
+      if (!proof) continue;
+      proofs.push({owner: cls.className, name, descriptor, removableRows: proof.removableRows,
+        unreachableHandlerPcs: proof.reachability?.unreachableHandlerPcs ?? []});
     }
   }
   return proofs;
 }
 
-module.exports = {collectCatchRemovalProofs};
+module.exports = {collectCatchRemovalProofs, removeProvenDeadCatches};

@@ -137,6 +137,18 @@ npm run cfr -- --outputdir /tmp/decompiled sources/VerySimple.class
 
 `npm run cfr` uses `src/decompiler/cfr.js`, so it does not require `CFR.jar` or a Java process. The CFR fixture tests under `test/fixtures/cfr` assemble bytecode with the repo-native Jasmin assembler and compare the JavaScript decompiler against ported CFR expected-output bodies.
 
+CFR-JS removes proven unreachable exception-table rows before emitting Java.
+It also removes code reachable only through those rows. The proof uses the
+loaded exception hierarchy, JVM handler order, and the protected instructions.
+Try-with-resources reconstruction uses the original exception table to recover
+the resource scopes and suppressed exceptions.
+To inspect or replay a proof against the same class files, run the following.
+
+```bash
+node scripts/prove-catch-removal.js classes > catch-proof.json
+node scripts/prove-catch-removal.js classes --verify catch-proof.json
+```
+
 After decompiling a complete Java source set, you can remove redundant
 `if (false) throw (Type) null;` statements from the start of `try` bodies.
 The cleanup compiles the original and candidate trees with `javac -g:none`
