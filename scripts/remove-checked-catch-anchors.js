@@ -29,6 +29,43 @@ function anchorsIn(source) {
   }));
 }
 
+function literalBranchesIn(source, anchors) {
+  if (!/\bif\s*\(\s*(?:true|false)\b/.test(source)) return [];
+  // The lexer offsets refer to translated text. Use them as raw offsets only
+  // when Java Unicode escapes have not changed the input.
+  if (translateUnicodeEscapes(source) !== source) return [];
+  const {tokens} = tokenizeJava(source);
+  const blockEnds = new Map(), opens = [];
+  for (const [index, token] of tokens.entries()) {
+    if (token.kind !== 'symbol') continue;
+    if (token.text === '{') opens.push(index);
+    else if (token.text === '}') blockEnds.set(opens.pop(), index);
+  }
+  const candidates = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (tokens[index].text !== 'if') continue;
+    const [branch, open, condition, close] = tokens.slice(index, index + 4);
+    if (open?.text !== '(' || close?.text !== ')'
+      || (condition?.text !== 'true' && condition?.text !== 'false')) continue;
+    const thenEnd = blockEnds.get(index + 4);
+    if (thenEnd === undefined || tokens[thenEnd + 1]?.text !== 'else') continue;
+    const elseStart = thenEnd + 2;
+    const elseEnd = blockEnds.get(elseStart);
+    if (elseEnd === undefined) continue;
+    const start = branch.range.startOffset, end = tokens[elseEnd].range.endOffset;
+    if (anchors.some(anchor => start < anchor.end && anchor.start < end)) continue;
+    const value = condition.text === 'true';
+    const chosenStart = tokens[value ? index + 4 : elseStart].range.startOffset;
+    const chosenEnd = tokens[value ? thenEnd : elseEnd].range.endOffset;
+    // Keep the surviving block's scope. Skip nested candidates in this pass
+    // so every reported removal has a distinct span in the original source.
+    candidates.push({start, end, line: branch.range.start.line, condition: value,
+      replacement: source.slice(chosenStart, chosenEnd)});
+    index = elseEnd;
+  }
+  return candidates;
+}
+
 function treeFiles(root, extension, dir = '') {
   return fs.readdirSync(path.join(root, dir), {withFileTypes: true}).flatMap(entry => {
     const relative = path.join(dir, entry.name);
@@ -46,7 +83,7 @@ function treeDigest(files) {
   return digest.digest('hex');
 }
 
-function removeCheckedCatchAnchors(sourceDir, destination, {release = '8', classpath = ''} = {}) {
+function removeCheckedCatchAnchors(sourceDir, destination, {release = '8', classpath = '', literalBranches = false} = {}) {
   sourceDir = fs.realpathSync(sourceDir);
   destination = path.resolve(destination);
   const parent = fs.realpathSync(path.dirname(destination));
@@ -64,7 +101,8 @@ function removeCheckedCatchAnchors(sourceDir, destination, {release = '8', class
   const candidates = new Map();
   for (const [file, bytes] of input) {
     const source = bytes.toString('utf8');
-    const edits = anchorsIn(source);
+    const anchors = anchorsIn(source);
+    const edits = literalBranches ? [...anchors, ...literalBranchesIn(source, anchors)].sort((a, b) => a.start - b.start) : anchors;
     if (edits.length) candidates.set(file, {source, edits});
   }
 
@@ -107,7 +145,7 @@ function removeCheckedCatchAnchors(sourceDir, destination, {release = '8', class
       for (const [file, {source, edits: sites}] of candidates) {
         let text = source;
         for (const site of sites.slice().reverse()) {
-          if (edits.has(site)) text = text.slice(0, site.start) + text.slice(site.end);
+          if (edits.has(site)) text = text.slice(0, site.start) + (site.replacement ?? '') + text.slice(site.end);
         }
         fs.writeFileSync(path.join(src, file), text);
       }
@@ -137,7 +175,8 @@ function removeCheckedCatchAnchors(sourceDir, destination, {release = '8', class
         [file, fs.readFileSync(path.join(src, file))]))), removed: [], retained: []};
     for (const [file, {edits}] of candidates) {
       for (const site of edits) {
-        const location = {file: file.split(path.sep).join('/'), line: site.line, type: site.type};
+        const location = {file: file.split(path.sep).join('/'), line: site.line,
+          ...(site.type === undefined ? {condition: site.condition} : {type: site.type})};
         if (accepted.has(site)) report.removed.push(location);
         else report.retained.push({...location, reason: retained.get(site)});
       }
@@ -152,13 +191,18 @@ function removeCheckedCatchAnchors(sourceDir, destination, {release = '8', class
 function main(argv) {
   const [sourceDir, output, ...flags] = argv;
   const options = {};
-  if (!sourceDir || !output || flags.length % 2 !== 0) {
-    throw new Error('Usage: node scripts/remove-checked-catch-anchors.js <sources> <new-output> [--release N] [--classpath PATH]');
+  if (!sourceDir || !output) {
+    throw new Error('Usage: node scripts/remove-checked-catch-anchors.js <sources> <new-output> [--release N] [--classpath PATH] [--literal-branches]');
   }
-  for (let i = 0; i < flags.length; i += 2) {
+  for (let i = 0; i < flags.length; i += 1) {
+    if (flags[i] === '--literal-branches' && !options.literalBranches) {
+      options.literalBranches = true;
+      continue;
+    }
     const [, name] = /^--(release|classpath)$/.exec(flags[i]) || [];
     if (!name || Object.hasOwn(options, name)) throw new Error('Unexpected option: ' + flags[i]);
-    options[name] = flags[i + 1];
+    if (i + 1 >= flags.length) throw new Error('Missing value for ' + flags[i]);
+    options[name] = flags[++i];
   }
   console.log(JSON.stringify(removeCheckedCatchAnchors(sourceDir, output, options), null, 2));
 }

@@ -148,6 +148,10 @@ Use the same JDK release and dependency classpath for each run.
 node scripts/remove-checked-catch-anchors.js decompiled cleaned --release 8 --classpath stubs.jar > catch-anchor-proof.json
 ```
 
+With `--literal-branches`, the same check also folds `if (true)` and
+`if (false)` with two braced alternatives, keeping the selected block's scope.
+The report records the original file, line and condition for each candidate.
+
 #### Provably goto-free structurer
 
 `src/decompiler/structurer.js` turns any **reducible** control-flow graph into a

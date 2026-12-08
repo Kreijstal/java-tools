@@ -42,6 +42,26 @@ public class TryExample {
 }
 `;
 
+const literalBranches = `
+    static int branches() {
+        int result = 0;
+        if (false) {
+            result = 100;
+        } else {
+            int amount = 2;
+            result += amount;
+        }
+        if (true) {
+            int amount = 3;
+            result += amount;
+        } else {
+            result = 100;
+        }
+        // if (false) { result = 100; } else { result = 200; }
+        return result;
+    }
+`;
+
 test('only removes catch anchors whose source still compiles to identical classes', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'checked-catch-anchors-'));
   try {
@@ -64,6 +84,27 @@ test('only removes catch anchors whose source still compiles to identical classe
     assert.deepEqual(removeCheckedCatchAnchors(input, replay), report);
     assert.equal(fs.readFileSync(path.join(replay, file), 'utf8'), expected);
     assert.throws(() => removeCheckedCatchAnchors(input, replay), /already exists/);
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('literal branch cleanup keeps the surviving blocks and leaves catch reachability intact', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'proven-literal-branches-'));
+  try {
+    const input = path.join(root, 'input');
+    const output = path.join(root, 'output');
+    const file = 'TryExample.java';
+    fs.mkdirSync(input);
+    fs.writeFileSync(path.join(input, file), source.slice(0, -2) + literalBranches + '}\n');
+    const cli = path.resolve(__dirname, '../scripts/remove-checked-catch-anchors.js');
+    const report = JSON.parse(execFileSync(process.execPath, [cli, input, output, '--literal-branches'], {encoding: 'utf8'}));
+    assert.deepEqual(report.removed.map(({type, condition}) => type ?? condition), ['FileNotFoundException', false, true]);
+    assert.deepEqual(report.retained.map(({type, reason}) => [type, reason]), [['IOException', 'javac-rejected-removal']]);
+    const result = fs.readFileSync(path.join(output, file), 'utf8');
+    assert.match(result, /\{\s+int amount = 2;\s+result \+= amount;\s+}\s+\{\s+int amount = 3;/);
+    assert.match(result, /\/\/ if \(false\) \{ result = 100; \} else \{ result = 200; \}/);
+    assert.doesNotMatch(result, /\n\s*if \((false|true)\) \{/);
   } finally {
     fs.rmSync(root, {recursive: true, force: true});
   }
