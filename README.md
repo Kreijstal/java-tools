@@ -149,6 +149,15 @@ node scripts/prove-catch-removal.js classes > catch-proof.json
 node scripts/prove-catch-removal.js classes --verify catch-proof.json
 ```
 
+A `shadowed-or-disjoint` proof records the earlier rows that cover the
+handler's protected instructions. It also records the exception roots possible
+at uncovered instructions. Every uncovered instruction must exclude the
+handler's catch type. The report lists unreachable handler entries separately
+because a removed row can share an entry with a live row or a normal branch.
+A row with `unreachable-protected-range` protects code that cannot be reached
+from the method entry through normal control flow or the remaining exception
+edges. This also removes catches nested inside a dead handler.
+
 After decompiling a complete Java source set, you can remove redundant
 `if (false) throw (Type) null;` statements from the start of `try` bodies.
 The cleanup compiles the original and candidate trees with `javac -g:none`

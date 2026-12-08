@@ -23,31 +23,62 @@ function exceptionBound(op) {
   return canThrowSynchronously(op) ? null : ERROR;
 }
 
+function disjointExceptionRoots(instructions, catchType, model) {
+  // Reaching Exception through a known hierarchy rules out Error. An
+  // unresolved catch type cannot establish either disjointness claim.
+  if (!catchType || !isAssignableExceptionType(catchType, EXCEPTION, model)) return null;
+  const bounds = instructions.map(({op}) => exceptionBound(op));
+  if (bounds.includes(null)) return null;
+  if (!bounds.includes(RUNTIME_EXCEPTION)) return [ERROR];
+  if (catchType === EXCEPTION || isAssignableExceptionType(catchType, RUNTIME_EXCEPTION, model)) return null;
+  return [ERROR, RUNTIME_EXCEPTION];
+}
+
 function proveRows(rows, instructions, model) {
   const proofs = [];
   for (const [index, row] of rows.entries()) {
-    const earlierIndex = rows.findIndex((earlier, order) => order < index
-      && earlier.startPc <= row.startPc && earlier.endPc >= row.endPc
-      && (earlier.catchType === null || earlier.catchType === THROWABLE
-        || (row.catchType !== null && isAssignableExceptionType(row.catchType, earlier.catchType, model))));
+    const coveringRows = [];
+    let earlierIndex = -1;
+    for (let order = 0; order < index; order += 1) {
+      const earlier = rows[order];
+      if (earlier.startPc >= row.endPc || earlier.endPc <= row.startPc) continue;
+      if (earlier.catchType === null || earlier.catchType === THROWABLE
+        || (row.catchType !== null && isAssignableExceptionType(row.catchType, earlier.catchType, model))) {
+        if (earlier.startPc <= row.startPc && earlier.endPc >= row.endPc) {
+          earlierIndex = order;
+          break;
+        }
+        coveringRows.push(order);
+      }
+    }
     if (earlierIndex >= 0) {
       proofs.push({index, ...row, reason: 'shadowed', earlierIndex});
       continue;
     }
 
-    // Reaching Exception through a known hierarchy rules out Error. An
-    // unresolved catch type cannot establish either disjointness claim.
-    if (!row.catchType || !isAssignableExceptionType(row.catchType, EXCEPTION, model)) continue;
     const protectedInstructions = instructions.filter(({pc}) => pc >= row.startPc && pc < row.endPc);
     if (!protectedInstructions.length) continue;
-    const bounds = protectedInstructions.map(item => exceptionBound(item.op));
-    if (bounds.includes(null)) continue;
-    const hasRuntimeThrows = bounds.includes(RUNTIME_EXCEPTION);
-    if (hasRuntimeThrows && (row.catchType === EXCEPTION
-      || isAssignableExceptionType(row.catchType, RUNTIME_EXCEPTION, model))) continue;
-    proofs.push({index, ...row, reason: 'exception-types-disjoint',
-      possibleExceptionRoots: hasRuntimeThrows ? [ERROR, RUNTIME_EXCEPTION] : [ERROR],
-      protectedInstructionCount: protectedInstructions.length});
+    const protectedInstructionCount = protectedInstructions.length;
+    const possibleExceptionRoots = disjointExceptionRoots(protectedInstructions, row.catchType, model);
+    if (possibleExceptionRoots) {
+      proofs.push({index, ...row, reason: 'exception-types-disjoint', possibleExceptionRoots, protectedInstructionCount});
+      continue;
+    }
+
+    // At each PC the first matching row wins. Ranges may cover the protected
+    // instructions together, or leave only instructions whose throws are disjoint.
+    if (!coveringRows.length) continue;
+    const earlierIndices = new Set();
+    const uncovered = protectedInstructions.filter(({pc}) => {
+      const earlier = coveringRows.find(candidate => pc >= rows[candidate].startPc && pc < rows[candidate].endPc);
+      if (earlier === undefined) return true;
+      earlierIndices.add(earlier);
+      return false;
+    });
+    const uncoveredExceptionRoots = uncovered.length ? disjointExceptionRoots(uncovered, row.catchType, model) : [];
+    if (!earlierIndices.size || !uncoveredExceptionRoots) continue;
+    proofs.push({index, ...row, reason: 'shadowed-or-disjoint', earlierIndices: [...earlierIndices].sort((a, b) => a - b),
+      uncoveredExceptionRoots, protectedInstructionCount, uncoveredInstructionCount: uncovered.length});
   }
   return proofs;
 }
@@ -55,34 +86,46 @@ function proveRows(rows, instructions, model) {
 function handlerReachability(code, rows, proofs) {
   if (code.codeItems.some(({instruction}) =>
     ['jsr', 'jsr_w', 'ret'].includes(normalizeInstruction(instruction)?.op))) return null;
-  const cfg = buildCfgFromCode(code.codeItems, [], rows.map(row => row.handlerPc));
+  const cfg = buildCfgFromCode(code.codeItems, [], rows.flatMap(row => [row.startPc, row.endPc, row.handlerPc]));
   const byPc = new Map(cfg.blocks.map(block => [code.codeItems[block.insns[0]].pc, block.id]));
   // A missing CFG target invalidates the reachability proof.
   if (cfg.term.some(term => (term.kind === 'goto' || term.kind === 'fall') && term.target == null
     || term.kind === 'cond' && (term.taken == null || term.fall == null)
     || term.kind === 'switch' && (term.default == null || term.cases.some(entry => entry.target == null)))) return null;
-  const removed = new Set(proofs.map(proof => proof.index));
-  const retained = rows.filter((_, index) => !removed.has(index));
-  // Even an unproved handler with a dead protected range is treated as an
-  // entry. This over-approximates reachability without discarding its code.
-  const liveRoots = [cfg.entry, ...retained.map(row => byPc.get(row.handlerPc))];
-  if (liveRoots.includes(undefined)) return null;
-  function visit(roots, excluded = new Set()) {
+  const directlyRemoved = new Set(proofs.map(proof => proof.index));
+  const inactive = new Set(rows.keys());
+  for (const index of directlyRemoved) inactive.delete(index);
+  if (rows.some(row => !byPc.has(row.handlerPc))) return null;
+  function visit(roots, successors, excluded = new Set()) {
     const pending = [...roots];
     const visited = new Set();
     while (pending.length) {
       const id = pending.pop();
       if (visited.has(id) || excluded.has(id)) continue;
       visited.add(id);
-      pending.push(...cfg.succ[id]);
+      pending.push(...successors(id));
     }
     return visited;
   }
-  const reachable = visit(liveRoots);
-  const unreachableHandlerPcs = [...new Set(proofs.map(proof => proof.handlerPc))]
-    .filter(pc => byPc.has(pc) && !reachable.has(byPc.get(pc)));
-  const deadBlocks = visit(unreachableHandlerPcs.map(pc => byPc.get(pc)), reachable);
-  return {unreachableHandlerPcs, deadInstructions: [...deadBlocks].flatMap(id => cfg.blocks[id].insns)};
+  // Every remaining row covering a reachable block can dispatch, regardless
+  // of its catch type or what the block actually throws. Rows protecting
+  // only dead handlers (including self-protecting handlers) never activate.
+  const reachable = visit([cfg.entry], id => {
+    const pc = code.codeItems[cfg.blocks[id].insns[0]].pc;
+    const successors = [...cfg.succ[id]];
+    for (const index of inactive) {
+      const {startPc, endPc, handlerPc} = rows[index];
+      if (pc < startPc || pc >= endPc) continue;
+      successors.push(byPc.get(handlerPc));
+      inactive.delete(index);
+    }
+    return successors;
+  });
+  const unreachableRows = [...inactive].map(index => ({index, ...rows[index], reason: 'unreachable-protected-range'}));
+  const unreachableHandlerPcs = [...new Set([...proofs, ...unreachableRows].map(proof => proof.handlerPc))]
+    .filter(pc => !reachable.has(byPc.get(pc)));
+  const deadBlocks = visit(unreachableHandlerPcs.map(pc => byPc.get(pc)), id => cfg.succ[id], reachable);
+  return {unreachableRows, unreachableHandlerPcs, deadInstructions: [...deadBlocks].flatMap(id => cfg.blocks[id].insns)};
 }
 
 function analyzeCode(code, model) {
@@ -101,7 +144,10 @@ function analyzeCode(code, model) {
     || (row.catchType !== null && typeof row.catchType !== 'string'))) return null;
   const removableRows = proveRows(rows, instructions, model);
   if (!removableRows.length) return null;
-  return {removableRows, reachability: handlerReachability(code, rows, removableRows)};
+  const reachability = handlerReachability(code, rows, removableRows);
+  removableRows.push(...(reachability?.unreachableRows ?? []));
+  removableRows.sort((left, right) => left.index - right.index);
+  return {removableRows, reachability};
 }
 
 function removeProvenDeadCatches(code, model) {
