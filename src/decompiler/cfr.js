@@ -5316,6 +5316,9 @@ function decompileOwnedStructuredControlFlow(code, method, cls, localState, opti
       cache.clear(); evaluating.clear(); forwardedStackIns.clear(); edgeStackInSources.clear();
       source = printCfgStateMachine(cfg, render, evaluate, codeItems, exceptionTable, declarations,
         methodReturnType(method), stateMachineConfiguration);
+      // The dispatcher replaces lexical catches with transfers to handler
+      // states. Their former catch locals now need shared carrier fields.
+      declarations.push(...localState.liftAllDeclarations(true, { includeScoped: true }));
       lines = [...new Set(declarations), ...source.split('\n')];
     }
     if (useStateMachine && Array.isArray(options.diagnostics)) {
@@ -10597,11 +10600,12 @@ function makeLocalState(paramTypes, isStatic, code = null, plainRefSlots = null,
     markDeclared(index) {
       declared.add(ensure(index));
     },
-    liftAllDeclarations(initialize = true) {
+    liftAllDeclarations(initialize = true, { includeScoped = false } = {}) {
       const lines = [];
       const keys = [...names.keys()].sort((a, b) => Number(String(a).split(':')[0]) - Number(String(b).split(':')[0]));
       for (const key of keys) {
-        if (initiallyDeclared.has(key) || scopedDeclared.has(key) || liftedDeclared.has(key)) continue;
+        if (initiallyDeclared.has(key) || liftedDeclared.has(key) ||
+            (!includeScoped && scopedDeclared.has(key))) continue;
         declared.add(key);
         liftedDeclared.add(key);
         const type = simplifyType(types.get(key));
