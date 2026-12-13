@@ -8,6 +8,14 @@ const { compileFixture, hotspot, runDetailed } = require('./helpers/closedWorld'
 
 const JIT = { compileWorker: false };
 
+test('closed module initializes java.awt.Point and reads its coordinates', () => {
+  const directory = compileFixture('ClosedAwtPoint');
+  const result = runDetailed(directory, 'ClosedAwtPoint', { closedWorld: true, jit: JIT });
+  assert.equal(result.failure, null, result.stderr);
+  assert.equal(result.output, hotspot(directory, 'ClosedAwtPoint'), result.stderr);
+  assert.ok(result.stats?.entries > 0, 'module entered');
+});
+
 test('closed module matches HotSpot on arithmetic, arrays, dispatch and exceptions', () => {
   const directory = compileFixture('ClosedCompute');
   const expected = hotspot(directory, 'ClosedCompute');

@@ -1,4 +1,5 @@
 const { writeField } = require('../../../core/objectModel');
+const { toInt } = require('../../../core/javaNumeric');
 function setFields(obj) {
   obj.fields = obj.fields || {};
   writeField(obj.fields, 'java/awt/Point.x', obj.x);
@@ -29,5 +30,10 @@ module.exports = {
     },
     'getX()D': (jvm, obj) => obj.x,
     'getY()D': (jvm, obj) => obj.y,
+    'setLocation(DD)V': (jvm, obj, args) => {
+      obj.x = toInt(Math.floor(args[0] + 0.5));
+      obj.y = toInt(Math.floor(args[1] + 0.5));
+      setFields(obj);
+    },
   },
 };
