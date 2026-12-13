@@ -80,6 +80,7 @@ const jreClasses = {
   'java/awt/event/MouseMotionListener': require('./java/awt/event/MouseMotionListener.js'),
   'java/awt/event/MouseWheelEvent': require('./java/awt/event/MouseWheelEvent.js'),
   'java/awt/event/MouseWheelListener': require('./java/awt/event/MouseWheelListener.js'),
+  'java/awt/geom/Point2D': require('./java/awt/geom/Point2D.js'),
   'java/awt/image/BufferedImage': require('./java/awt/image/BufferedImage.js'),
   'java/awt/image/ColorModel': require('./java/awt/image/ColorModel.js'),
   'java/awt/image/DataBuffer': require('./java/awt/image/DataBuffer.js'),
