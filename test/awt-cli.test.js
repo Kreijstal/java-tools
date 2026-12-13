@@ -78,10 +78,12 @@ test('AWT framework - Event handling', (t) => {
 
 test('browser AWT input bridge translates DOM input for guest listeners', (t) => {
     const handlers = new Map();
+    const captured = [];
     const canvas = {
         width: 800,
         height: 600,
         style: {},
+        setPointerCapture: id => captured.push(id),
         addEventListener: (name, handler) => handlers.set(name, handler),
         getBoundingClientRect: () => ({ left: 10, top: 20, width: 400, height: 300 }),
         focus: () => {},
@@ -101,6 +103,10 @@ test('browser AWT input bridge translates DOM input for guest listeners', (t) =>
     browserInput.registerInputComponent(jvm, component, 'key');
     browserInput.focusInputComponent(jvm, component);
     browserInput.attachBrowserInput(jvm, canvas);
+    handlers.get('pointerdown')({pointerType: 'mouse', pointerId: 7, isTrusted: true});
+    handlers.get('pointerdown')({pointerType: 'touch', pointerId: 8, isTrusted: true});
+    handlers.get('pointerdown')({pointerType: 'mouse', pointerId: 9, isTrusted: false});
+    t.deepEqual(captured, [7], 'capture physical mouse drags for releases outside the canvas');
     const domEvent = (extra = {}) => ({
         clientX: 210, clientY: 170, button: 0, buttons: 1, detail: 1,
         shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,
