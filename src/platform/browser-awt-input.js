@@ -138,6 +138,15 @@ function attachBrowserInput(jvm, canvas, source = null) {
   canvas.tabIndex = 0;
   canvas.style.outline = 'none';
 
+  // AWT delivers a drag and its release to the component where it began,
+  // even when the mouse leaves that component. The browser releases capture
+  // automatically on pointerup. Keep ordinary hover and touch handling intact.
+  canvas.addEventListener('pointerdown', event => {
+    if (event.pointerType === 'mouse' && event.isTrusted) {
+      canvas.setPointerCapture?.(event.pointerId);
+    }
+  });
+
   const mouse = (domName, kind, methodName, id) => canvas.addEventListener(domName, event => {
     if (domName === 'mousedown') {
       const preferred = targets(jvm, 'key', false, source)[0] ||
