@@ -60,6 +60,64 @@ const SHIFT = { iaload: 2, laload: 3, faload: 2, daload: 3, baload: 0, caload: 1
 // ClosedWorld.reprSubtype for the lattice).
 const typed = (repr) => !!repr && repr !== 'any' && repr !== 'null';
 const NULL_REF = [OP.ref_null, HT.none];
+const EMPTY_SITES = Object.freeze([]);
+
+function typeKey(typeBytes) {
+  if (typeof typeBytes === 'number') return typeBytes;
+  if (typeBytes.length === 1) return typeBytes[0];
+  const h = typeBytes[1];
+  return typeof h === 'object' ? `${typeBytes[0]}:${h.stype ?? h.type}` : `${typeBytes[0]}:${h}`;
+}
+
+function pushUleb(out, value) {
+  let v = value >>> 0;
+  if (v < 0x80) { out.push(v); return; }
+  if (v < 0x4000) { out.push((v & 0x7f) | 0x80, v >>> 7); return; }
+  if (value > 0xffffffff || value < 0) throw new Error(`uleb out of range: ${value}`);
+  do {
+    let byte = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) byte |= 0x80;
+    out.push(byte);
+  } while (v !== 0);
+}
+
+function pushSleb(out, value) {
+  if (typeof value === 'bigint') {
+    let v = value;
+    for (;;) {
+      const byte = Number(v & 0x7fn);
+      v >>= 7n;
+      if ((v === 0n && (byte & 0x40) === 0) || (v === -1n && (byte & 0x40) !== 0)) {
+        out.push(byte);
+        return;
+      }
+      out.push(byte | 0x80);
+    }
+  }
+  let v = value | 0;
+  if (v !== value) throw new Error(`sleb32 out of range: ${value}`);
+  if (v >= -64 && v <= 63) { out.push(v & 0x7f); return; }
+  for (;;) {
+    const byte = v & 0x7f;
+    v >>= 7;
+    if ((v === 0 && (byte & 0x40) === 0) || (v === -1 && (byte & 0x40) !== 0)) {
+      out.push(byte);
+      return;
+    }
+    out.push(byte | 0x80);
+  }
+}
+
+function pushZero(out, kind) {
+  switch (kind) {
+    case 'I': out.push(OP.i32_const, 0); return;
+    case 'J': out.push(OP.i64_const, 0); return;
+    case 'F': out.push(OP.f32_const, 0, 0, 0, 0); return;
+    case 'D': out.push(OP.f64_const, 0, 0, 0, 0, 0, 0, 0, 0); return;
+    default: out.push(OP.ref_null, HT.none); return;
+  }
+}
 
 function zero(kind) {
   switch (kind) {
@@ -102,14 +160,22 @@ class ClosedCompiler {
     this.fn = entry.fn;
     this.plan = entry.plan;
     this.locals = [];          // extra local types beyond params
-    this.localOfValue = new Map();
+    let maxId = 0;
+    for (let i = 0; i < entry.fn.values.length; i++) {
+      const id = entry.fn.values[i].id;
+      if (id >= maxId) maxId = id + 1;
+    }
+    this.maxValueId = maxId;
+    this.localOfValue = new Int32Array(maxId).fill(-1);
     this.scratch = new Map();  // type key -> [local indices] reused within one node
     this.paramCount = entry.paramKinds.length;
   }
 
   compile() {
     const fn = this.fn;
-    fn.params.forEach((param, index) => this.localOfValue.set(param.id, index));
+    for (let index = 0; index < fn.params.length; index++) {
+      this.localOfValue[fn.params[index].id] = index;
+    }
     // A handler local the handler never reads has no kind of its own, yet it
     // still carries the slot's value into the join after the handler. It
     // takes the kind of the phi it flows into.
@@ -124,6 +190,7 @@ class ClosedCompiler {
         }
       }
     }
+    this.indexHandlerValues();
     this.inferHandlerLocalKinds();
     this.markShadowedHandlerLocals();
     this.inferReprs();
@@ -157,7 +224,7 @@ class ClosedCompiler {
     // Entry phis seeded from parameters (a loop back to the method entry).
     const entryBlock = fn.blocks[fn.entry];
     if (entryBlock.phis.length && entryBlock.predIds[0] === 'entry') {
-      code.push(...this.edgeCopies('entry', fn.entry));
+      this.emitEdgeCopies('entry', fn.entry, code);
     }
     // Uncovered null dereferences branch here (br_on_null) and throw NPE.
     // Covered ones throw at the site so their own handler can catch it.
@@ -165,6 +232,7 @@ class ClosedCompiler {
     this.context = [{ kind: 'npe' }];
     this.tryDepth = 0;
     this.checked = new Set();
+    this.checkedTrail = [];
     this.analyzeDerived();
     for (const param of fn.params) code.push(...this.deriveCode(param));
     for (const node of this.invariantReceiverFields) {
@@ -214,15 +282,17 @@ class ClosedCompiler {
 
   // ---- values -----------------------------------------------------------
   live(value) {
-    return value && ['I', 'J', 'F', 'D', 'A'].includes(value.kind);
+    if (!value) return false;
+    const k = value.kind;
+    return k === 'I' || k === 'J' || k === 'F' || k === 'D' || k === 'A';
   }
 
   localFor(value) {
-    let index = this.localOfValue.get(value.id);
-    if (index === undefined) {
+    let index = this.localOfValue[value.id];
+    if (index < 0) {
       index = this.paramCount + this.locals.length;
       this.locals.push(this.world.wasmType(value.kind, this.reprOf(value)));
-      this.localOfValue.set(value.id, index);
+      this.localOfValue[value.id] = index;
     }
     return index;
   }
@@ -230,7 +300,20 @@ class ClosedCompiler {
   use(value, kind) {
     if (!value || value.op === 'undef' || !this.live(value)) return zero(kind || value?.kind);
     if (value.op === 'aconst_null' || this.reprOf(value) === 'null') return NULL_REF;
-    return [OP.local_get, ...uleb(this.localFor(value))];
+    const index = this.localFor(value);
+    return index < 0x80 ? [OP.local_get, index] : [OP.local_get, ...uleb(index)];
+  }
+
+  pushUse(out, value, kind) {
+    if (!value || value.op === 'undef' || !this.live(value)) { pushZero(out, kind || value?.kind); return; }
+    if (value.op === 'aconst_null' || this.reprOf(value) === 'null') { out.push(OP.ref_null, HT.none); return; }
+    out.push(OP.local_get);
+    pushUleb(out, this.localFor(value));
+  }
+
+  pushSet(out, value) {
+    out.push(OP.local_set);
+    pushUleb(out, this.localFor(value));
   }
 
   // A reference value as `repr` (a typed callee parameter or return).
@@ -315,15 +398,20 @@ class ClosedCompiler {
     }
     // A proven null-only phi can be emitted as the reference bottom type,
     // rather than read from an anyref local on a typed incoming edge.
-    this.reprs = new Map([...types].map(([id, t]) => [id, t.repr]));
+    const reprs = new Array(this.maxValueId);
+    for (const [id, t] of types) reprs[id] = t.repr;
+    this.reprs = reprs;
   }
 
-  reprOf(value) { return (value && this.reprs?.get(value.id)) || 'any'; }
+  reprOf(value) { return (value && this.reprs && this.reprs[value.id]) || 'any'; }
 
-  set(value) { return [OP.local_set, ...uleb(this.localFor(value))]; }
+  set(value) {
+    const index = this.localFor(value);
+    return index < 0x80 ? [OP.local_set, index] : [OP.local_set, ...uleb(index)];
+  }
 
   temp(typeBytes) {
-    const key = JSON.stringify(typeBytes);
+    const key = typeKey(typeBytes);
     const pool = this.scratchFree?.get(key);
     if (pool && pool.length) return pool.pop();
     const index = this.paramCount + this.locals.length;
@@ -332,109 +420,162 @@ class ClosedCompiler {
   }
 
   release(typeBytes, index) {
-    const key = JSON.stringify(typeBytes);
+    const key = typeKey(typeBytes);
     (this.scratchFree ||= new Map());
-    if (!this.scratchFree.has(key)) this.scratchFree.set(key, []);
-    this.scratchFree.get(key).push(index);
+    let pool = this.scratchFree.get(key);
+    if (!pool) { pool = []; this.scratchFree.set(key, pool); }
+    pool.push(index);
   }
 
   // ---- control flow (Ramsey) ---------------------------------------------
   analyzeControl() {
     const fn = this.fn;
     const blocks = fn.blocks;
+    const n = blocks.length;
     const reachable = fn.reachable;
-    const succ = new Map(), succAll = new Map();
+    const succ = new Array(n);
+    const succAll = new Array(n);
+    const hasHandlers = !!(this.entry.handlerBlocks && this.entry.handlerBlocks.size);
     for (const id of reachable) {
-      const all = successorsOf(blocks[id].term).filter((t) => reachable.has(t));
+      const raw = successorsOf(blocks[id].term);
+      const all = [];
+      for (let i = 0; i < raw.length; i++) if (reachable.has(raw[i])) all.push(raw[i]);
       // Exception edges: one per covered throwing site and handler, so a
       // handler reached from several sites is a merge node.
-      for (const site of this.throwSites(id)) {
-        for (const h of site.entries) all.push(this.entry.handlerBlocks.get(h));
+      if (hasHandlers) {
+        const sites = this.throwSites(id);
+        for (let i = 0; i < sites.length; i++) {
+          const entries = sites[i].entries;
+          for (let j = 0; j < entries.length; j++) all.push(this.entry.handlerBlocks.get(entries[j]));
+        }
       }
-      succAll.set(id, all);
-      succ.set(id, [...new Set(all)]);
+      succAll[id] = all;
+      if (all.length <= 1) {
+        succ[id] = all;
+      } else if (all.length === 2) {
+        succ[id] = all[0] === all[1] ? [all[0]] : all;
+      } else {
+        succ[id] = [...new Set(all)];
+      }
     }
     // Reverse postorder from the entry.
-    const post = [], seen = new Set();
-    const stack = [[fn.entry, 0]];
-    seen.add(fn.entry);
-    while (stack.length) {
-      const top = stack[stack.length - 1];
-      const list = succ.get(top[0]);
-      if (top[1] < list.length) {
-        const next = list[top[1]++];
-        if (!seen.has(next)) { seen.add(next); stack.push([next, 0]); }
+    const post = [];
+    const seen = new Uint8Array(n);
+    const stackNode = [fn.entry];
+    const stackIdx = [0];
+    seen[fn.entry] = 1;
+    while (stackNode.length) {
+      const top = stackNode.length - 1;
+      const u = stackNode[top];
+      const list = succ[u];
+      const idx = stackIdx[top];
+      if (idx < list.length) {
+        stackIdx[top] = idx + 1;
+        const next = list[idx];
+        if (!seen[next]) { seen[next] = 1; stackNode.push(next); stackIdx.push(0); }
       } else {
-        post.push(top[0]);
-        stack.pop();
+        post.push(u);
+        stackNode.pop();
+        stackIdx.pop();
       }
     }
     const rpo = post.reverse();
-    const rpoIndex = new Map(rpo.map((id, i) => [id, i]));
+    const rpoIndex = new Int32Array(n).fill(-1);
+    const preds = new Array(n);
+    for (let i = 0; i < rpo.length; i++) {
+      const id = rpo[i];
+      rpoIndex[id] = i;
+      preds[id] = [];
+    }
+    for (let i = 0; i < rpo.length; i++) {
+      const id = rpo[i];
+      const list = succ[id];
+      for (let j = 0; j < list.length; j++) preds[list[j]].push(id);
+    }
     // Dominators (Cooper-Harvey-Kennedy).
-    const preds = new Map(rpo.map((id) => [id, []]));
-    for (const id of rpo) for (const t of succ.get(id)) preds.get(t).push(id);
-    const idom = new Map([[fn.entry, fn.entry]]);
+    const idom = new Int32Array(n).fill(-1);
+    idom[fn.entry] = fn.entry;
     const intersect = (a, b) => {
       while (a !== b) {
-        while (rpoIndex.get(a) > rpoIndex.get(b)) a = idom.get(a);
-        while (rpoIndex.get(b) > rpoIndex.get(a)) b = idom.get(b);
+        while (rpoIndex[a] > rpoIndex[b]) a = idom[a];
+        while (rpoIndex[b] > rpoIndex[a]) b = idom[b];
       }
       return a;
     };
     for (let changed = true; changed;) {
       changed = false;
-      for (const id of rpo) {
+      for (let i = 0; i < rpo.length; i++) {
+        const id = rpo[i];
         if (id === fn.entry) continue;
-        let next;
-        for (const p of preds.get(id)) {
-          if (!idom.has(p)) continue;
-          next = next === undefined ? p : intersect(p, next);
+        let next = -1;
+        const pList = preds[id];
+        for (let j = 0; j < pList.length; j++) {
+          const p = pList[j];
+          if (idom[p] < 0) continue;
+          next = next < 0 ? p : intersect(p, next);
         }
-        if (next !== undefined && idom.get(id) !== next) { idom.set(id, next); changed = true; }
+        if (next >= 0 && idom[id] !== next) { idom[id] = next; changed = true; }
       }
     }
     const dominates = (a, b) => {
-      for (let x = b; ; x = idom.get(x)) {
+      for (let x = b; ; x = idom[x]) {
         if (x === a) return true;
-        if (x === idom.get(x)) return false;
+        if (x === idom[x]) return false;
       }
     };
-    const loopHeaders = new Set(), forward = new Map(rpo.map((id) => [id, 0]));
-    for (const u of rpo) {
-      for (const v of succAll.get(u)) {
-        if (rpoIndex.get(v) <= rpoIndex.get(u)) {
+    const loopHeaders = new Set();
+    const isLoopHeader = new Uint8Array(n);
+    const forward = new Int32Array(n);
+    for (let i = 0; i < rpo.length; i++) {
+      const u = rpo[i];
+      const ru = rpoIndex[u];
+      const list = succAll[u];
+      for (let j = 0; j < list.length; j++) {
+        const v = list[j];
+        if (rpoIndex[v] <= ru) {
           if (!dominates(v, u)) throw new Unsupported('irreducible control flow');
+          isLoopHeader[v] = 1;
           loopHeaders.add(v);
         } else {
-          forward.set(v, forward.get(v) + 1);
+          forward[v] += 1;
         }
       }
     }
-    const children = new Map(rpo.map((id) => [id, []]));
-    for (const id of rpo) if (id !== fn.entry) children.get(idom.get(id)).push(id);
+    const children = new Array(n);
+    const isMerge = new Uint8Array(n);
+    for (let i = 0; i < rpo.length; i++) {
+      const id = rpo[i];
+      children[id] = [];
+      if (forward[id] >= 2) isMerge[id] = 1;
+    }
+    for (let i = 0; i < rpo.length; i++) {
+      const id = rpo[i];
+      if (id !== fn.entry) children[idom[id]].push(id);
+    }
     this.rpoIndex = rpoIndex;
     this.loopHeaders = loopHeaders;
-    this.mergeNodes = new Set(rpo.filter((id) => forward.get(id) >= 2));
+    this.isLoopHeader = isLoopHeader;
+    this.isMerge = isMerge;
     this.children = children;
   }
 
   // Covered throwing sites of a block: {node|term, itemIdx, entries}.
   throwSites(blockId) {
+    if (!this.entry.handlerBlocks) return EMPTY_SITES;
     this.throwSiteCache ||= new Map();
-    if (this.throwSiteCache.has(blockId)) return this.throwSiteCache.get(blockId);
+    const cached = this.throwSiteCache.get(blockId);
+    if (cached !== undefined) return cached;
     const block = this.fn.blocks[blockId];
     const sites = [];
-    if (this.entry.handlerBlocks) {
-      for (const node of block.body) {
-        if (!mayThrow(node)) continue;
-        const entries = this.coveringEntries(node.itemIdx);
-        if (entries.length) sites.push({ node, itemIdx: node.itemIdx, entries });
-      }
-      if (block.term.insnOp === 'athrow') {
-        const entries = this.coveringEntries(block.term.itemIdx);
-        if (entries.length) sites.push({ term: block.term, itemIdx: block.term.itemIdx, entries });
-      }
+    for (let i = 0; i < block.body.length; i++) {
+      const node = block.body[i];
+      if (!mayThrow(node)) continue;
+      const entries = this.coveringEntries(node.itemIdx);
+      if (entries.length) sites.push({ node, itemIdx: node.itemIdx, entries });
+    }
+    if (block.term.insnOp === 'athrow') {
+      const entries = this.coveringEntries(block.term.itemIdx);
+      if (entries.length) sites.push({ term: block.term, itemIdx: block.term.itemIdx, entries });
     }
     this.throwSiteCache.set(blockId, sites);
     return sites;
@@ -452,68 +593,101 @@ class ClosedCompiler {
     // Class initialization checks already done on every path to x stay done
     // in x's dominator subtree. A handler block is entered from the middle of
     // its throwing block, so it starts with nothing assumed.
-    const saved = this.checked;
-    this.checked = this.fn.blocks[x].isHandlerEntry ? new Set() : new Set(saved);
+    if (this.fn.blocks[x].isHandlerEntry) {
+      const savedSet = this.checked, savedTrail = this.checkedTrail;
+      this.checked = new Set();
+      this.checkedTrail = [];
+      this.doTreeInner(x, out);
+      this.checked = savedSet;
+      this.checkedTrail = savedTrail;
+      return;
+    }
+    const mark = this.checkedTrail.length;
     this.doTreeInner(x, out);
-    this.checked = saved;
+    while (this.checkedTrail.length > mark) this.checked.delete(this.checkedTrail.pop());
   }
 
   doTreeInner(x, out) {
-    const merges = this.children.get(x).filter((y) => this.mergeNodes.has(y))
-      .sort((a, b) => this.rpoIndex.get(b) - this.rpoIndex.get(a));
-    if (this.loopHeaders.has(x)) {
+    const kids = this.children[x];
+    let merges = EMPTY_SITES;
+    if (kids.length) {
+      for (let i = 0; i < kids.length; i++) {
+        const y = kids[i];
+        if (this.isMerge[y]) {
+          if (merges === EMPTY_SITES) merges = [y];
+          else merges.push(y);
+        }
+      }
+      if (merges.length > 1) merges.sort((a, b) => this.rpoIndex[b] - this.rpoIndex[a]);
+    }
+    if (this.isLoopHeader[x]) {
       out.push(OP.loop, 0x40);
       this.context.push({ kind: 'loop', target: x });
-      this.nodeWithin(x, merges, out);
+      this.nodeWithin(x, merges, 0, out);
       this.context.pop();
       out.push(OP.end, OP.unreachable);
     } else {
-      this.nodeWithin(x, merges, out);
+      this.nodeWithin(x, merges, 0, out);
     }
   }
 
-  nodeWithin(x, merges, out) {
-    if (merges.length === 0) {
+  nodeWithin(x, merges, index, out) {
+    if (index >= merges.length) {
       this.emitBlockBody(x, out);
       this.emitTerminator(x, out);
       return;
     }
-    const [y, ...rest] = merges;
+    const y = merges[index];
     out.push(OP.block, 0x40);
     this.context.push({ kind: 'block', target: y });
-    this.nodeWithin(x, rest, out);
+    this.nodeWithin(x, merges, index + 1, out);
     this.context.pop();
     out.push(OP.end);
     this.doTree(y, out);
   }
 
   doBranch(source, target, out, exceptional = false) {
-    if (!exceptional) out.push(...this.edgeCopies(source, target));
-    if (this.rpoIndex.get(target) <= this.rpoIndex.get(source)) {
-      out.push(OP.br, ...uleb(this.depthOf('loop', target)));
-    } else if (this.mergeNodes.has(target)) {
-      out.push(OP.br, ...uleb(this.depthOf('block', target)));
+    if (!exceptional) this.emitEdgeCopies(source, target, out);
+    if (this.rpoIndex[target] <= this.rpoIndex[source]) {
+      out.push(OP.br);
+      pushUleb(out, this.depthOf('loop', target));
+    } else if (this.isMerge[target]) {
+      out.push(OP.br);
+      pushUleb(out, this.depthOf('block', target));
     } else {
       this.doTree(target, out);
     }
   }
 
-  // Parallel copy of `target`'s live phis for the edge from `source`.
   edgeCopies(source, target) {
+    const out = [];
+    this.emitEdgeCopies(source, target, out);
+    return out;
+  }
+
+  // Parallel copy of `target`'s live phis for the edge from `source`.
+  emitEdgeCopies(source, target, out) {
     const block = this.fn.blocks[target];
-    const phis = block.phis.filter((phi) => this.live(phi) && (phi.uses.length || this.shadowedHandlerLocals?.has(phi)));
-    if (!phis.length) return [];
+    const allPhis = block.phis;
+    if (!allPhis.length) return;
+    let phis = null;
+    for (let i = 0; i < allPhis.length; i++) {
+      const phi = allPhis[i];
+      if (this.live(phi) && (phi.uses.length || this.shadowedHandlerLocals?.has(phi))) {
+        (phis ||= []).push(phi);
+      }
+    }
+    if (!phis) return;
     const index = block.predIds.indexOf(source);
     if (index < 0) throw new Error(`edge ${source}->${target} missing from predIds`);
-    const out = [];
     // A join kept only for a handler can merge a slot reused at another kind.
     // The verifier makes that slot unusable, so the edge needs only a zero.
-    for (const phi of phis) {
+    for (let i = 0; i < phis.length; i++) {
+      const phi = phis[i];
       const arg = phi.args[index];
-      out.push(...this.use(arg?.kind === phi.kind ? arg : null, phi.kind));
+      this.pushUse(out, arg?.kind === phi.kind ? arg : null, phi.kind);
     }
-    for (let i = phis.length - 1; i >= 0; i--) out.push(...this.set(phis[i]));
-    return out;
+    for (let i = phis.length - 1; i >= 0; i--) this.pushSet(out, phis[i]);
   }
 
   // ---- terminators ---------------------------------------------------------
@@ -667,7 +841,7 @@ class ClosedCompiler {
       const first = reads[0], local = this.localFor(first);
       this.invariantReceiverFields.push(first);
       for (const node of reads) {
-        this.localOfValue.set(node.id, local);
+        this.localOfValue[node.id] = local;
         this.invariantReceiverFieldNodes.add(node);
       }
     }
@@ -675,19 +849,43 @@ class ClosedCompiler {
 
   emitBlockBody(x, out) {
     const block = this.fn.blocks[x];
-    for (const phi of block.phis) out.push(...this.deriveCode(phi));
-    if (block.isHandlerEntry) {
-      for (const value of this.fn.values) {
-        if (value.block === x && (value.op === 'handler_local' || value.op === 'caught_exception')) out.push(...this.deriveCode(value));
+    const hasDerived = this.derived.size > 0;
+    if (hasDerived) {
+      for (let i = 0; i < block.phis.length; i++) {
+        const d = this.deriveCode(block.phis[i]);
+        if (d.length) out.push(...d);
+      }
+      if (block.isHandlerEntry && this.handlerValuesByBlock) {
+        const hv = this.handlerValuesByBlock.get(x);
+        if (hv) {
+          for (let i = 0; i < hv.length; i++) {
+            const d = this.deriveCode(hv[i]);
+            if (d.length) out.push(...d);
+          }
+        }
       }
     }
-    const sites = new Map(this.throwSites(x).filter((s) => s.node).map((s) => [s.node, s]));
-    for (const node of block.body) {
-      if (this.invariantReceiverFieldNodes.has(node)) continue;
-      const site = sites.get(node);
-      if (site) this.emitCovered(x, site, (inner) => this.emitNode(node, inner), out);
+    const throwList = this.throwSites(x);
+    let sites = null;
+    if (throwList.length) {
+      sites = new Map();
+      for (let i = 0; i < throwList.length; i++) {
+        if (throwList[i].node) sites.set(throwList[i].node, throwList[i]);
+      }
+    }
+    const inv = this.invariantReceiverFieldNodes;
+    const hasInv = inv.size > 0;
+    const body = block.body;
+    for (let i = 0; i < body.length; i++) {
+      const node = body[i];
+      if (hasInv && inv.has(node)) continue;
+      const site = sites ? sites.get(node) : undefined;
+      if (site) this.emitCovered(x, site, node, out);
       else this.emitNode(node, out);
-      if (node.op !== 'caught_exception') out.push(...this.deriveCode(node));
+      if (hasDerived && node.op !== 'caught_exception') {
+        const d = this.deriveCode(node);
+        if (d.length) out.push(...d);
+      }
     }
   }
 
@@ -777,60 +975,102 @@ class ClosedCompiler {
   // try { op } catch $jx { first matching handler entry, else rethrow }.
   // Locals the handlers read are captured just before the op, which is the
   // frame state a Java handler observes.
-  emitCovered(x, site, emit, out) {
-    out.push(...this.handlerShadows(site));
+  emitCovered(x, site, emitOrNode, out) {
+    this.emitHandlerShadows(site, out);
     out.push(OP.try, 0x40);
     this.context.push({ kind: 'try' });
     this.tryDepth += 1;
-    emit(out);
+    if (typeof emitOrNode === 'function') emitOrNode(out);
+    else this.emitNode(emitOrNode, out);
     this.tryDepth -= 1;
     const exc = this.temp([VT.anyref]);
-    out.push(OP.catch, { tag: 'jx' }, OP.local_set, ...uleb(exc));
-    if (this.depthLocal !== undefined) out.push(OP.local_get, ...uleb(this.depthLocal), OP.global_set, { global: 'depth' });
-    for (const entry of site.entries) {
+    out.push(OP.catch, { tag: 'jx' }, OP.local_set);
+    pushUleb(out, exc);
+    if (this.depthLocal !== undefined) {
+      out.push(OP.local_get);
+      pushUleb(out, this.depthLocal);
+      out.push(OP.global_set, { global: 'depth' });
+    }
+    for (let i = 0; i < site.entries.length; i++) {
+      const entry = site.entries[i];
       const handler = this.entry.handlerBlocks.get(entry);
-      const caught = this.fn.blocks[handler].body.find((n) => n.op === 'caught_exception');
-      const enter = [];
-      if (caught && caught.uses.length) enter.push(OP.local_get, ...uleb(exc), ...this.set(caught));
+      const caught = this.caughtByBlock?.get(handler);
+      const hasCaught = !!(caught && caught.uses.length);
       const type = entry.catchType && entry.catchType !== 'any' ? entry.catchType : null;
       if (!type) {
-        out.push(...enter);
+        if (hasCaught) { out.push(OP.local_get); pushUleb(out, exc); this.pushSet(out, caught); }
         this.doBranch(x, handler, out, true);
         break;
       }
-      out.push(OP.local_get, ...uleb(exc), OP.call, { fn: this.world.exceptionTypeImport(type) }, OP.if, 0x40);
+      out.push(OP.local_get);
+      pushUleb(out, exc);
+      out.push(OP.call, { fn: this.world.exceptionTypeImport(type) }, OP.if, 0x40);
       this.context.push({ kind: 'if' });
-      out.push(...enter);
+      if (hasCaught) { out.push(OP.local_get); pushUleb(out, exc); this.pushSet(out, caught); }
       this.doBranch(x, handler, out, true);
       this.context.pop();
       out.push(OP.end);
     }
-    out.push(OP.local_get, ...uleb(exc), OP.throw, { tag: 'jx' });
+    out.push(OP.local_get);
+    pushUleb(out, exc);
+    out.push(OP.throw, { tag: 'jx' });
     this.release([VT.anyref], exc);
     this.context.pop();
     out.push(OP.end);
   }
 
-  handlerShadows(site) {
-    const out = [];
+  emitHandlerShadows(site, out) {
     const defs = this.fn.slotDefsBefore?.get(site.itemIdx);
-    for (const entry of site.entries) {
-      const handler = this.entry.handlerBlocks.get(entry);
-      for (const local of this.handlerLocals(handler)) {
+    const entries = site.entries;
+    for (let i = 0; i < entries.length; i++) {
+      const handler = this.entry.handlerBlocks.get(entries[i]);
+      const locals = this.handlerLocals(handler);
+      for (let j = 0; j < locals.length; j++) {
+        const local = locals[j];
         const def = defs?.get(local.imm.slot);
-        out.push(...(def && def.kind === local.kind ? this.use(def, local.kind) : zero(local.kind)), ...this.set(local));
+        if (def && def.kind === local.kind) this.pushUse(out, def, local.kind);
+        else pushZero(out, local.kind);
+        this.pushSet(out, local);
       }
     }
-    return out;
+  }
+
+  indexHandlerValues() {
+    if (!this.entry.handlerBlocks?.size) return;
+    const localsByBlock = new Map();
+    const valuesByBlock = new Map();
+    const caughtByBlock = new Map();
+    const values = this.fn.values;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (v.op === 'handler_local') {
+        let list = localsByBlock.get(v.block);
+        if (!list) { list = []; localsByBlock.set(v.block, list); }
+        list.push(v);
+        let hv = valuesByBlock.get(v.block);
+        if (!hv) { hv = []; valuesByBlock.set(v.block, hv); }
+        hv.push(v);
+      } else if (v.op === 'caught_exception') {
+        if (!caughtByBlock.has(v.block)) caughtByBlock.set(v.block, v);
+        let hv = valuesByBlock.get(v.block);
+        if (!hv) { hv = []; valuesByBlock.set(v.block, hv); }
+        hv.push(v);
+      }
+    }
+    this.allHandlerLocalsByBlock = localsByBlock;
+    this.handlerValuesByBlock = valuesByBlock;
+    this.caughtByBlock = caughtByBlock;
   }
 
   handlerLocals(handler) {
     this.handlerLocalCache ||= new Map();
-    if (!this.handlerLocalCache.has(handler)) {
-      this.handlerLocalCache.set(handler, this.fn.values.filter((v) => v.op === 'handler_local' &&
-        v.block === handler && this.wantedHandlerLocal(v)));
+    let list = this.handlerLocalCache.get(handler);
+    if (!list) {
+      const all = this.allHandlerLocalsByBlock?.get(handler);
+      list = all ? all.filter((v) => this.wantedHandlerLocal(v)) : EMPTY_SITES;
+      this.handlerLocalCache.set(handler, list);
     }
-    return this.handlerLocalCache.get(handler);
+    return list;
   }
 
   // A handler local read directly (not through a phi) may reach here without
@@ -840,29 +1080,57 @@ class ClosedCompiler {
   inferHandlerLocalKinds() {
     if (!this.entry.handlerBlocks?.size || !this.fn.slotDefsBefore) return;
     // Phi inputs take the phi's kind (compile()); this is for direct readers.
-    const pending = this.fn.values.filter((v) => v.op === 'handler_local' && !this.live(v)
-      && v.uses.some((use) => use.op !== 'phi'));
+    const pending = [];
+    if (this.allHandlerLocalsByBlock) {
+      for (const list of this.allHandlerLocalsByBlock.values()) {
+        for (let i = 0; i < list.length; i++) {
+          const v = list[i];
+          if (!this.live(v) && v.uses.some((use) => use.op !== 'phi')) pending.push(v);
+        }
+      }
+    }
     if (!pending.length) return;
     const handlerOf = new Map();
     for (const [entry, block] of this.entry.handlerBlocks) {
-      if (!handlerOf.has(block)) handlerOf.set(block, []);
-      handlerOf.get(block).push(entry);
+      let list = handlerOf.get(block);
+      if (!list) { list = []; handlerOf.set(block, list); }
+      list.push(entry);
     }
-    for (const v of pending) {
-      const covered = new Set(handlerOf.get(v.block) || []);
-      const kinds = new Set();
-      for (let blockId = 0; blockId < this.fn.blocks.length; blockId++) {
-        if (!this.fn.blocks[blockId]?.term) continue;
-        for (const site of this.throwSites(blockId)) {
-          if (!site.entries.some((entry) => covered.has(entry))) continue;
-          const def = this.fn.slotDefsBefore.get(site.itemIdx)?.get(v.imm.slot);
-          if (def && this.live(def)) kinds.add(def.kind);
+    const allSites = this._allCoveredSites();
+    for (let pi = 0; pi < pending.length; pi++) {
+      const v = pending[pi];
+      const covered = new Set(handlerOf.get(v.block) || EMPTY_SITES);
+      let kind = null, conflict = false;
+      for (let si = 0; si < allSites.length; si++) {
+        const site = allSites[si];
+        let hit = false;
+        for (let ei = 0; ei < site.entries.length; ei++) {
+          if (covered.has(site.entries[ei])) { hit = true; break; }
+        }
+        if (!hit) continue;
+        const def = this.fn.slotDefsBefore.get(site.itemIdx)?.get(v.imm.slot);
+        if (def && this.live(def)) {
+          if (kind === null) kind = def.kind;
+          else if (kind !== def.kind) { conflict = true; break; }
         }
       }
       // Slots are reused with other types across a try range; only a kind
       // every covered site agrees on is the handler's.
-      if (kinds.size === 1) v.kind = [...kinds][0];
+      if (kind !== null && !conflict) v.kind = kind;
     }
+  }
+
+  _allCoveredSites() {
+    if (this._coveredSitesList) return this._coveredSitesList;
+    const sites = [];
+    const blocks = this.fn.blocks;
+    for (let blockId = 0; blockId < blocks.length; blockId++) {
+      if (!blocks[blockId]?.term) continue;
+      const list = this.throwSites(blockId);
+      for (let i = 0; i < list.length; i++) sites.push(list[i]);
+    }
+    this._coveredSitesList = sites;
+    return sites;
   }
 
   // Makes `def` (read by a handler's frame copy as `kind`) materialized.
@@ -895,25 +1163,33 @@ class ClosedCompiler {
   // its resource).
   markShadowedHandlerLocals() {
     if (!this.entry.handlerBlocks?.size || !this.fn.slotDefsBefore) return;
-    const byBlock = new Map();
-    for (const v of this.fn.values) {
-      if (v.op !== 'handler_local') continue;
-      if (!byBlock.has(v.block)) byBlock.set(v.block, []);
-      byBlock.get(v.block).push(v);
-    }
+    const byBlock = this.allHandlerLocalsByBlock;
+    if (!byBlock || !byBlock.size) return;
     this.shadowedHandlerLocals = new Set();
+    const allSites = this._allCoveredSites();
+    if (!allSites.length) return;
+    // Pre-collect (defs, handlerBlockLocals) pairs that actually have handler locals.
+    const pairs = [];
+    for (let si = 0; si < allSites.length; si++) {
+      const site = allSites[si];
+      const defs = this.fn.slotDefsBefore.get(site.itemIdx);
+      if (!defs) continue;
+      for (let ei = 0; ei < site.entries.length; ei++) {
+        const locals = byBlock.get(this.entry.handlerBlocks.get(site.entries[ei]));
+        if (locals && locals.length) pairs.push(defs, locals);
+      }
+    }
+    if (!pairs.length) return;
     for (let changed = true; changed;) {
       changed = false;
-      for (let blockId = 0; blockId < this.fn.blocks.length; blockId++) {
-        if (!this.fn.blocks[blockId]?.term) continue;
-        for (const site of this.throwSites(blockId)) {
-          const defs = this.fn.slotDefsBefore.get(site.itemIdx);
-          if (!defs) continue;
-          for (const entry of site.entries) {
-            for (const local of byBlock.get(this.entry.handlerBlocks.get(entry)) || []) {
-              if (!this.wantedHandlerLocal(local)) continue;
-              if (this.keepShadowed(defs.get(local.imm.slot), local.kind)) changed = true;
-            }
+      for (let pi = 0; pi < pairs.length; pi += 2) {
+        const defs = pairs[pi], locals = pairs[pi + 1];
+        for (let li = 0; li < locals.length; li++) {
+          const local = locals[li];
+          if (!this.wantedHandlerLocal(local)) continue;
+          const def = defs.get(local.imm.slot);
+          if (def && (def.op === 'handler_local' || def.op === 'phi')) {
+            if (this.keepShadowed(def, local.kind)) changed = true;
           }
         }
       }
@@ -922,11 +1198,14 @@ class ClosedCompiler {
 
   finish(node, out) {
     if (node.kind && node.kind !== 'V' && this.live(node)) {
-      const repr = node.kind === 'A' ? this.reprOf(node) : null;
-      if (typed(repr) && !this.world.reprSubtype(this.producedRepr(node), repr)) out.push(...this.castTo(repr));
-      out.push(...this.set(node));
+      if (node.kind === 'A') {
+        const repr = this.reprOf(node);
+        if (typed(repr) && !this.world.reprSubtype(this.producedRepr(node), repr)) out.push(...this.castTo(repr));
+      }
+      this.pushSet(out, node);
+    } else if (node.kind && node.kind !== 'V') {
+      out.push(OP.drop);
     }
-    else if (node.kind && node.kind !== 'V') out.push(OP.drop);
   }
 
   // Representation an emitted node leaves on the stack; host imports, field
@@ -949,60 +1228,86 @@ class ClosedCompiler {
   emitNode(node, out) {
     const op = node.op;
     this.currentNode = node;
-    const arg = (i, kind) => this.use(node.args[i], kind);
     if (op === 'param' || op === 'phi' || op === 'caught_exception' || op === 'handler_local') return;
-    if (op in ICONST) { out.push(OP.i32_const, ...sleb(ICONST[op])); return this.finish(node, out); }
-    if (op in LCONST) { out.push(OP.i64_const, ...sleb(LCONST[op])); return this.finish(node, out); }
-    if (op in FCONST) { out.push(OP.f32_const, ...f32bytes(FCONST[op])); return this.finish(node, out); }
-    if (op in DCONST) { out.push(OP.f64_const, ...f64bytes(DCONST[op])); return this.finish(node, out); }
-    if (op === 'aconst_null') { out.push(...NULL_REF); return this.finish(node, out); }
-    if (op === 'bipush' || op === 'sipush') { out.push(OP.i32_const, ...sleb(Number(node.imm))); return this.finish(node, out); }
+    const ic = ICONST[op];
+    if (ic !== undefined) { out.push(OP.i32_const); pushSleb(out, ic); return this.finish(node, out); }
+    const lc = LCONST[op];
+    if (lc !== undefined) { out.push(OP.i64_const); pushSleb(out, lc); return this.finish(node, out); }
+    const fc = FCONST[op];
+    if (fc !== undefined) { out.push(OP.f32_const, ...f32bytes(fc)); return this.finish(node, out); }
+    const dc = DCONST[op];
+    if (dc !== undefined) { out.push(OP.f64_const, ...f64bytes(dc)); return this.finish(node, out); }
+    if (op === 'aconst_null') { out.push(OP.ref_null, HT.none); return this.finish(node, out); }
+    if (op === 'bipush' || op === 'sipush') { out.push(OP.i32_const); pushSleb(out, Number(node.imm)); return this.finish(node, out); }
     if (op === 'ldc' || op === 'ldc_w' || op === 'ldc2_w') { out.push(...this.constant(node)); return this.finish(node, out); }
     if (op === 'iinc') {
-      out.push(...arg(0, 'I'), OP.i32_const, ...sleb(Number(node.imm.delta)), OP.i32_add);
+      this.pushUse(out, node.args[0], 'I');
+      out.push(OP.i32_const);
+      pushSleb(out, Number(node.imm.delta));
+      out.push(OP.i32_add);
       return this.finish(node, out);
     }
-    if (BIN[op] !== undefined) { out.push(...arg(0, node.kind), ...arg(1, node.kind), BIN[op]); return this.finish(node, out); }
+    const binOp = BIN[op];
+    if (binOp !== undefined) {
+      this.pushUse(out, node.args[0], node.kind);
+      this.pushUse(out, node.args[1], node.kind);
+      out.push(binOp);
+      return this.finish(node, out);
+    }
     if (op === 'lshl' || op === 'lshr' || op === 'lushr') {
-      out.push(...arg(0, 'J'), ...arg(1, 'I'), OP.i64_extend_i32_s, { lshl: OP.i64_shl, lshr: OP.i64_shr_s, lushr: OP.i64_shr_u }[op]);
+      this.pushUse(out, node.args[0], 'J');
+      this.pushUse(out, node.args[1], 'I');
+      out.push(OP.i64_extend_i32_s, op === 'lshl' ? OP.i64_shl : op === 'lshr' ? OP.i64_shr_s : OP.i64_shr_u);
       return this.finish(node, out);
     }
     if (op === 'idiv' || op === 'irem' || op === 'ldiv' || op === 'lrem') { out.push(...this.division(node)); return this.finish(node, out); }
     if (op === 'frem' || op === 'drem') {
       const wide = op === 'drem';
-      out.push(...arg(0, wide ? 'D' : 'F'), ...arg(1, wide ? 'D' : 'F'));
+      this.pushUse(out, node.args[0], wide ? 'D' : 'F');
+      this.pushUse(out, node.args[1], wide ? 'D' : 'F');
       const name = wide ? 'drem' : 'frem';
       const t = wide ? VT.f64 : VT.f32;
       out.push(OP.call, { fn: this.world.hostImport(name, [t, t], [t]) });
       return this.finish(node, out);
     }
-    if (op === 'ineg') { out.push(OP.i32_const, 0, ...arg(0, 'I'), OP.i32_sub); return this.finish(node, out); }
-    if (op === 'lneg') { out.push(OP.i64_const, 0, ...arg(0, 'J'), OP.i64_sub); return this.finish(node, out); }
-    if (op === 'fneg') { out.push(...arg(0, 'F'), OP.f32_neg); return this.finish(node, out); }
-    if (op === 'dneg') { out.push(...arg(0, 'D'), OP.f64_neg); return this.finish(node, out); }
+    if (op === 'ineg') { out.push(OP.i32_const, 0); this.pushUse(out, node.args[0], 'I'); out.push(OP.i32_sub); return this.finish(node, out); }
+    if (op === 'lneg') { out.push(OP.i64_const, 0); this.pushUse(out, node.args[0], 'J'); out.push(OP.i64_sub); return this.finish(node, out); }
+    if (op === 'fneg') { this.pushUse(out, node.args[0], 'F'); out.push(OP.f32_neg); return this.finish(node, out); }
+    if (op === 'dneg') { this.pushUse(out, node.args[0], 'D'); out.push(OP.f64_neg); return this.finish(node, out); }
     if (op === 'lcmp') {
-      out.push(...arg(0, 'J'), ...arg(1, 'J'), OP.i64_gt_s, ...arg(0, 'J'), ...arg(1, 'J'), OP.i64_lt_s, OP.i32_sub);
+      this.pushUse(out, node.args[0], 'J'); this.pushUse(out, node.args[1], 'J'); out.push(OP.i64_gt_s);
+      this.pushUse(out, node.args[0], 'J'); this.pushUse(out, node.args[1], 'J'); out.push(OP.i64_lt_s, OP.i32_sub);
       return this.finish(node, out);
     }
     if (op === 'fcmpl' || op === 'fcmpg' || op === 'dcmpl' || op === 'dcmpg') {
       const wide = op[0] === 'd', k = wide ? 'D' : 'F';
-      const [gt, lt, ne] = wide ? [OP.f64_gt, OP.f64_lt, OP.f64_ne] : [OP.f32_gt, OP.f32_lt, OP.f32_ne];
-      out.push(OP.i32_const, ...sleb(op.endsWith('g') ? 1 : -1));
-      out.push(...arg(0, k), ...arg(1, k), gt, ...arg(0, k), ...arg(1, k), lt, OP.i32_sub);
-      out.push(...arg(0, k), ...arg(0, k), ne, ...arg(1, k), ...arg(1, k), ne, OP.i32_or);
-      out.push(OP.select);
+      const gt = wide ? OP.f64_gt : OP.f32_gt, lt = wide ? OP.f64_lt : OP.f32_lt, ne = wide ? OP.f64_ne : OP.f32_ne;
+      out.push(OP.i32_const); pushSleb(out, op.endsWith('g') ? 1 : -1);
+      this.pushUse(out, node.args[0], k); this.pushUse(out, node.args[1], k); out.push(gt);
+      this.pushUse(out, node.args[0], k); this.pushUse(out, node.args[1], k); out.push(lt, OP.i32_sub);
+      this.pushUse(out, node.args[0], k); this.pushUse(out, node.args[0], k); out.push(ne);
+      this.pushUse(out, node.args[1], k); this.pushUse(out, node.args[1], k); out.push(ne, OP.i32_or, OP.select);
       return this.finish(node, out);
     }
     // The opcode names its input kind; an undefined input (a slot no path
     // wrote) still needs a zero of that kind, not a null reference.
-    if (CONVERT[op]) { out.push(...arg(0, op[0].toUpperCase().replace('L', 'J')), ...CONVERT[op]); return this.finish(node, out); }
-    if (op === 'i2c') { out.push(...arg(0, 'I'), OP.i32_const, ...sleb(0xffff), OP.i32_and); return this.finish(node, out); }
+    const conv = CONVERT[op];
+    if (conv) {
+      const c0 = op[0];
+      this.pushUse(out, node.args[0], c0 === 'l' ? 'J' : c0 === 'i' ? 'I' : c0 === 'f' ? 'F' : 'D');
+      for (let i = 0; i < conv.length; i++) out.push(conv[i]);
+      return this.finish(node, out);
+    }
+    if (op === 'i2c') { this.pushUse(out, node.args[0], 'I'); out.push(OP.i32_const); pushSleb(out, 0xffff); out.push(OP.i32_and); return this.finish(node, out); }
     if (PRIM_ARRAY[op]) { out.push(...this.primitiveArray(node)); return this.finish(node, out); }
     if (op === 'aaload' || op === 'aastore') { out.push(...this.referenceArray(node)); return this.finish(node, out); }
     if (op === 'arraylength') { out.push(...this.arrayLength(node)); return this.finish(node, out); }
     const plan = this.plan.get(node.id);
     if (!plan) throw new Unsupported(`no plan for ${op}`);
-    if (plan.initClass) out.push(...this.initCheck(plan.initClass));
+    if (plan.initClass) {
+      const init = this.initCheck(plan.initClass);
+      if (init.length) out.push(...init);
+    }
     out.push(...(this.world.saveStates && op.startsWith('invoke') ? this.capturable(node, plan) : this.planned(node, plan)));
     return this.finish(node, out);
   }
@@ -1255,6 +1560,14 @@ class ClosedCompiler {
       case 'call': return this.call(node, plan);
       case 'virtual': return this.virtualCall(node, plan);
       case 'noop': return [];
+      case 'bytecode-invoke': {
+        const code = [OP.i32_const, ...sleb(plan.siteId)];
+        plan.argKinds.forEach((kind, i) => code.push(...arg(i, kind)));
+        code.push(OP.call, { fn: plan.fn });
+        if (!this.parkable(plan.fn)) return code;
+        const results = this.world.imports.get(plan.fn).results;
+        return this.withPark(code, results.length ? KIND_OF_VT.get(results[0]) : 'V');
+      }
       case 'import': {
         // Generic synchronous host operation: arguments in order, one call.
         const code = [];
@@ -1299,8 +1612,9 @@ class ClosedCompiler {
   // Lazy class initialization: one load of the class's readiness word; only
   // the first access calls out to run the initializer.
   initCheck(target) {
-    if (this.checked.has(target.className)) return [];
+    if (this.checked.has(target.className)) return EMPTY_SITES;
     this.checked.add(target.className);
+    this.checkedTrail.push(target.className);
     const init = this.world.hostImport('init', [VT.i32], []);
     const call = this.world.jspi
       ? this.withPark([OP.i32_const, ...sleb(target.id), OP.call, { fn: init }], 'V')
@@ -1438,7 +1752,7 @@ class ClosedCompiler {
     // A class id no arm covers, or a receiver outside closed storage with no
     // host call: the bytecode fallback (JSPI), else a loud closed-world error.
     const miss = (clsCode) => plan.fallbackFn
-      ? [...this.callArgs(node, plan, plan.fallbackFn), OP.call, { fn: plan.fallbackFn }, ...castResult]
+      ? [OP.i32_const, ...sleb(plan.siteId), ...this.callArgs(node, plan, plan.fallbackFn), OP.call, { fn: plan.fallbackFn }, ...castResult]
       : [...clsCode, OP.i32_const, ...sleb(plan.siteId),
         OP.call, { fn: this.world.hostImport('vmiss', [VT.i32, VT.i32], []) }, OP.unreachable];
     code.push(...miss([OP.local_get, ...uleb(cls)]));

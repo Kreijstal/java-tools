@@ -109,20 +109,72 @@ function mayThrowOp(op) {
   return typeof op === 'string' && MAY_THROW.test(op);
 }
 
+// Precomputed static kinded effects for all opcodes whose effect does not
+// depend on the instruction's immediate operand.
+const STATIC_KINDED_EFFECTS = Object.create(null);
+const DYNAMIC_OPS = new Set([
+  'ldc', 'ldc_w', 'ldc2_w',
+  'getstatic', 'putstatic', 'getfield', 'putfield',
+  'invokestatic', 'invokevirtual', 'invokespecial', 'invokeinterface', 'invokedynamic',
+  'multianewarray',
+]);
+const PUSH_KINDS_SINGLE = {
+  I: Object.freeze(['I']), J: Object.freeze(['J']), F: Object.freeze(['F']),
+  D: Object.freeze(['D']), A: Object.freeze(['A']), V: Object.freeze([]),
+};
+const FIELD_EFFECTS = Object.create(null);
+for (const kind of ['I', 'J', 'F', 'D', 'A']) {
+  const width = (kind === 'J' || kind === 'D') ? 2 : 1;
+  FIELD_EFFECTS[`getstatic:${kind}`] = Object.freeze({ popSlots: 0, pushSlots: width, essential: true, pushKinds: PUSH_KINDS_SINGLE[kind], mayThrow: true });
+  FIELD_EFFECTS[`putstatic:${kind}`] = Object.freeze({ popSlots: width, pushSlots: 0, essential: true, pushKinds: PUSH_KINDS_SINGLE.V, mayThrow: true });
+  FIELD_EFFECTS[`getfield:${kind}`] = Object.freeze({ popSlots: 1, pushSlots: width, essential: true, pushKinds: PUSH_KINDS_SINGLE[kind], mayThrow: true });
+  FIELD_EFFECTS[`putfield:${kind}`] = Object.freeze({ popSlots: 1 + width, pushSlots: 0, essential: true, pushKinds: PUSH_KINDS_SINGLE.V, mayThrow: true });
+}
+const INVOKE_EFFECT_CACHE = new Map();
+
 // Full kinded effect: instructionUtils' slot effect plus push kinds and a
 // coarse mayThrow flag. Returns null for unsupported/unkindable ops (jsr and
 // friends included — getStackEffect knows jsr's slots but SSA rejects
 // subroutines, so kinding stops there).
 function kindedStackEffect(op, instruction = null) {
+  const cached = STATIC_KINDED_EFFECTS[op];
+  if (cached !== undefined) return cached;
   if (op === 'jsr' || op === 'jsr_w' || op === 'ret') return null;
+
+  if (op === 'getstatic' || op === 'putstatic' || op === 'getfield' || op === 'putfield') {
+    const desc = memberDescriptor(instruction);
+    const kind = kindFromDescriptor(desc);
+    if (!kind || kind === 'V') return null;
+    return FIELD_EFFECTS[`${op}:${kind}`] || null;
+  }
+
+  if (op === 'invokestatic' || op === 'invokevirtual' || op === 'invokespecial' || op === 'invokeinterface') {
+    const desc = memberDescriptor(instruction);
+    if (!desc) return null;
+    const key = (op === 'invokestatic' ? 'S:' : 'I:') + desc;
+    let res = INVOKE_EFFECT_CACHE.get(key);
+    if (res !== undefined) return res;
+    const effect = getStackEffect(op, instruction);
+    if (!effect) return null;
+    const retKind = returnKindFromMethodDescriptor(desc);
+    if (!retKind) return null;
+    res = Object.freeze({ ...effect, pushKinds: PUSH_KINDS_SINGLE[retKind], mayThrow: true });
+    if (INVOKE_EFFECT_CACHE.size < 16384) INVOKE_EFFECT_CACHE.set(key, res);
+    return res;
+  }
+
   const effect = getStackEffect(op, instruction);
   if (!effect) return null;
   if (effect.special) {
-    return { ...effect, pushKinds: null, mayThrow: false };
+    const res = Object.freeze({ ...effect, pushKinds: null, mayThrow: false });
+    if (!DYNAMIC_OPS.has(op)) STATIC_KINDED_EFFECTS[op] = res;
+    return res;
   }
   const kinds = pushKinds(op, instruction);
   if (kinds === null && effect.pushSlots > 0) return null;
-  return { ...effect, pushKinds: kinds || [], mayThrow: mayThrowOp(op) };
+  const res = Object.freeze({ ...effect, pushKinds: kinds || PUSH_KINDS_SINGLE.V, mayThrow: mayThrowOp(op) });
+  if (!DYNAMIC_OPS.has(op)) STATIC_KINDED_EFFECTS[op] = res;
+  return res;
 }
 
 module.exports = {

@@ -22,6 +22,7 @@
 
 const { checkArrayStore } = require('../../core/arrayStore');
 const { buildSsa, resolveHandlerRanges } = require('../../analysis/opgraph/ssa');
+const { mayThrowOp } = require('../../analysis/opgraph/stackEffects');
 const { VT, OP, GC, ModuleBuilder, structType, subType, refNull, ref, uleb, sleb } = require('./wasmBuilder');
 const { closedTypes, OBJ_FIELDS, T_OBJ, T_PARR, T_RARR, T_REFS } = require('./representation');
 const { ClosedCompiler, Unsupported, WT } = require('./ClosedCompiler');
@@ -33,6 +34,7 @@ const {yieldToEventLoop, hostPaintsBetweenTasks} = require('../../core/hostYield
 const SLICE_MS = 10;
 const now = typeof performance !== 'undefined' ? () => performance.now() : () => Date.now();
 const REJECT_OPS = new Set(['jsr', 'jsr_w', 'ret', 'invokedynamic']);
+const EMPTY_LIST = Object.freeze([]);
 const NEWARRAY = { 4: 'boolean', 5: 'char', 6: 'float', 7: 'double', 8: 'byte', 9: 'short', 10: 'int', 11: 'long' };
 
 class ClosedWorldError extends Error {}
@@ -256,103 +258,203 @@ class ClosedWorld {
   findDeclaredMethod(className, name, descriptor) {
     const ast = this.classAst(className);
     if (!ast) return null;
-    for (const item of ast.items) {
-      if (item.type === 'method' && item.method.name === name && item.method.descriptor === descriptor) return item.method;
+    this._declaredMethodCache ||= new WeakMap();
+    let bySig = this._declaredMethodCache.get(ast);
+    if (!bySig) {
+      bySig = new Map();
+      for (const item of ast.items) {
+        if (item.type === 'method') {
+          const m = item.method;
+          const sig = `${m.name}${m.descriptor}`;
+          if (!bySig.has(sig)) bySig.set(sig, m);
+        }
+      }
+      this._declaredMethodCache.set(ast, bySig);
     }
-    return null;
+    return bySig.get(`${name}${descriptor}`) || null;
   }
 
   // Resolve like invokevirtual: walk superclasses; a JRE class in the chain
   // answers with its native shim; finally default interface methods.
   resolveVirtual(className, name, descriptor) {
+    this._ensureHierarchyCaches();
+    const cacheKey = `${className}\0${name}\0${descriptor}`;
+    const cached = this._virtualCache.get(cacheKey);
+    if (cached !== undefined) return cached;
     const jvm = this.jvm;
     let current = className;
     const interfaces = [];
+    let resolved = null;
     while (current) {
       if (jvm.jre && jvm.jre[current]) {
         const native = jvm._jreFindMethod(current, name, descriptor);
-        if (native) return { native, owner: current };
+        if (native) { resolved = { native, owner: current }; break; }
       }
       const ast = this.classAst(current);
       if (!ast) break;
       const method = this.findDeclaredMethod(current, name, descriptor);
-      if (method && !flagsOf(method).includes('abstract') && !isStaticMethod(method)) return { method, owner: current };
-      interfaces.push(...(ast.interfaces || []));
+      if (method && !flagsOf(method).includes('abstract') && !isStaticMethod(method)) { resolved = { method, owner: current }; break; }
+      if (ast.interfaces && ast.interfaces.length) interfaces.push(...ast.interfaces);
       current = ast.superClassName || null;
     }
-    const seen = new Set();
-    while (interfaces.length) {
-      const iface = interfaces.shift();
-      if (seen.has(iface)) continue;
-      seen.add(iface);
-      const method = this.findDeclaredMethod(iface, name, descriptor);
-      if (method && !flagsOf(method).includes('abstract') && !isStaticMethod(method) &&
-          method.attributes?.some((a) => a.type === 'code')) return { method, owner: iface };
-      interfaces.push(...(this.classAst(iface)?.interfaces || []));
+    if (!resolved && interfaces.length) {
+      const seen = new Set();
+      for (let i = 0; i < interfaces.length; i++) {
+        const iface = interfaces[i];
+        if (seen.has(iface)) continue;
+        seen.add(iface);
+        const method = this.findDeclaredMethod(iface, name, descriptor);
+        if (method && !flagsOf(method).includes('abstract') && !isStaticMethod(method) &&
+            method.attributes?.some((a) => a.type === 'code')) { resolved = { method, owner: iface }; break; }
+        const parents = this.classAst(iface)?.interfaces;
+        if (parents && parents.length) interfaces.push(...parents);
+      }
     }
-    return null;
+    this._virtualCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   // invokestatic / invokespecial resolution from a starting class.
   resolveFrom(className, name, descriptor, wantStatic) {
+    this._ensureHierarchyCaches();
+    const cacheKey = `${wantStatic ? 'S' : 'I'}\0${className}\0${name}\0${descriptor}`;
+    const cached = this._resolveFromCache.get(cacheKey);
+    if (cached !== undefined) return cached;
     const jvm = this.jvm;
     let current = className;
+    let resolved = null;
     while (current) {
       const native = jvm.jre && jvm.jre[current] ? jvm._jreFindMethod(current, name, descriptor) : null;
-      if (native) return { native, owner: current };
+      if (native) { resolved = { native, owner: current }; break; }
       const ast = this.classAst(current);
-      if (!ast) return null;
+      if (!ast) break;
       const method = this.findDeclaredMethod(current, name, descriptor);
-      if (method) return isStaticMethod(method) === wantStatic ? { method, owner: current } : null;
-      if (name === '<init>') return null;
+      if (method) { resolved = isStaticMethod(method) === wantStatic ? { method, owner: current } : null; break; }
+      if (name === '<init>') break;
       current = ast.superClassName || null;
     }
-    return null;
+    this._resolveFromCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   // Declaring class of a static field reachable from `owner`.
   staticFieldOwner(owner, name, descriptor) {
+    this._ensureHierarchyCaches();
+    const cacheKey = `${owner}\0${name}\0${descriptor}`;
+    const cached = this._staticOwnerCache.get(cacheKey);
+    if (cached !== undefined) return cached;
     const jvm = this.jvm;
     const queue = [owner];
     const seen = new Set();
-    while (queue.length) {
-      const current = queue.shift();
+    let resolved = null;
+    for (let qi = 0; qi < queue.length; qi++) {
+      const current = queue[qi];
       if (!current || seen.has(current)) continue;
       seen.add(current);
       const ast = this.classAst(current);
       if (ast?.items.some((item) => item.type === 'field' && item.field.name === name &&
-          (item.field.flags || []).includes('static'))) return current;
+          (item.field.flags || []).includes('static'))) { resolved = current; break; }
       const jreStatics = jvm.jre?.[current]?.staticFields;
       if (jreStatics && (jreStatics instanceof Map ? jreStatics.has(`${name}:${descriptor}`)
-        : Object.hasOwn(jreStatics, `${name}:${descriptor}`))) return current;
-      if (ast) queue.push(ast.superClassName, ...(ast.interfaces || []));
-      else if (jvm.jre?.[current]?.super) queue.push(jvm.jre[current].super);
+        : Object.hasOwn(jreStatics, `${name}:${descriptor}`))) { resolved = current; break; }
+      if (ast) {
+        if (ast.superClassName) queue.push(ast.superClassName);
+        if (ast.interfaces && ast.interfaces.length) queue.push(...ast.interfaces);
+      } else if (jvm.jre?.[current]?.super) {
+        queue.push(jvm.jre[current].super);
+      }
     }
-    return null;
+    this._staticOwnerCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   staticStore(className) {
     return this.jvm.classes[className]?.staticFields || this.jvm.jre?.[className]?.staticFields || null;
   }
 
+  // Build inverted subtype index once per class-loading epoch so every
+  // virtual/interface/type-test lookup is O(1) instead of scanning every class.
+  _ensureHierarchyCaches() {
+    const epoch = this.jvm.classEpoch || 0;
+    if (this._hierarchyEpoch === epoch && this._subclassIndex) return;
+    // Detect whether any concrete guest class actually changed before discarding
+    // the full index (getClassObjectSync can register JRE stubs mid-analysis).
+    const jvm = this.jvm;
+    const names = Object.keys(jvm.classes);
+    let concreteCount = 0;
+    for (let i = 0; i < names.length; i++) {
+      const n = names[i];
+      if (this.isGuestClass(n) && !this.isAbstract(n)) concreteCount++;
+    }
+    this._hierarchyEpoch = epoch;
+    if (this._subclassIndex && this._concreteGuestCount === concreteCount && this._allClassCount === names.length) {
+      return;
+    }
+    this._allClassCount = names.length;
+    this._virtualCache = new Map();
+    this._resolveFromCache = new Map();
+    this._staticOwnerCache = new Map();
+    if (this._subclassIndex && this._concreteGuestCount === concreteCount) {
+      // Only non-guest / abstract classes changed (e.g. a JRE stub added during
+      // ldc Class): concrete guest subclasses and virtual dispatch arms are unchanged.
+      return;
+    }
+    this._concreteGuestCount = concreteCount;
+    this._virtualArmsCache = new Map();
+    const index = new Map();
+    const addTarget = (target, entry, seenTargets) => {
+      if (seenTargets.has(target)) return;
+      seenTargets.add(target);
+      let list = index.get(target);
+      if (!list) { list = []; index.set(target, list); }
+      list.push(entry);
+    };
+    const jre = jvm.jre || null;
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (!this.isGuestClass(name) || this.isAbstract(name)) continue;
+      const entry = { name, id: this.classId(name) };
+      const visited = new Set();
+      const seenTargets = new Set();
+      const stack = [name];
+      while (stack.length) {
+        const cur = stack.pop();
+        if (!cur || visited.has(cur)) continue;
+        visited.add(cur);
+        addTarget(cur, entry, seenTargets);
+        const slash = cur.lastIndexOf('/');
+        if (slash >= 0) addTarget(cur.slice(slash + 1), entry, seenTargets);
+        const classData = jvm.classes[cur];
+        const cls = classData && classData.ast && classData.ast.classes && classData.ast.classes[0];
+        if (cls) {
+          if (cls.superClassName) stack.push(cls.superClassName);
+          const ifaces = cls.interfaces;
+          if (ifaces) for (let j = 0; j < ifaces.length; j++) stack.push(ifaces[j]);
+        } else if (jre && jre[cur]) {
+          const jreClass = jre[cur];
+          const superName = typeof jreClass.super === 'string'
+            ? jreClass.super : (jreClass.super && jreClass.super.type) || null;
+          if (superName) stack.push(superName);
+          const ifaces = jreClass.interfaces;
+          if (ifaces) for (let j = 0; j < ifaces.length; j++) stack.push(ifaces[j]);
+        }
+      }
+      addTarget('java/lang/Object', entry, seenTargets);
+      addTarget('Object', entry, seenTargets);
+    }
+    this._subclassIndex = index;
+  }
+
+  _subclassIdsRef(target) {
+    this._ensureHierarchyCaches();
+    return this._subclassIndex.get(target) || EMPTY_LIST;
+  }
+
   // Concrete loaded classes assignable to `target` (class ids). Every call
   // site asks, so the answer is kept per target while no class is added
-  // (classes are only ever added, so an unchanged count is an unchanged set).
+  // (classes are only ever added, so an unchanged epoch is an unchanged set).
   subclassIds(target) {
-    const names = Object.keys(this.jvm.classes);
-    if (this.subclassCacheSize !== names.length) {
-      this.subclassCache = new Map();
-      this.subclassCacheSize = names.length;
-    }
-    let ids = this.subclassCache.get(target);
-    if (ids) return ids.slice();
-    ids = [];
-    for (const name of names) {
-      if (!this.isGuestClass(name) || this.isAbstract(name)) continue;
-      if (this.jvm.isInstanceOfSync(name, target)) ids.push({ name, id: this.classId(name) });
-    }
-    this.subclassCache.set(target, ids);
-    return ids.slice();
+    return this._subclassIdsRef(target).slice();
   }
 
   // ---- imports ----------------------------------------------------------
@@ -870,6 +972,7 @@ class ClosedWorld {
 
   // A synchronous native call as an import: (receiver?, args...) -> result.
   nativeImport(key, native, descriptor, hasReceiver) {
+    if (this.imports.has(key)) return key;
     // The standard currentThread native cannot suspend, push guest frames or
     // change thread state. Keep its time-slice poll, but avoid allocating an
     // argument array and testing the general host-result protocol on every
@@ -1071,7 +1174,7 @@ class ClosedWorld {
   loopEntryFor(record) {
     const built = this.loopMethod(record);
     if (!built) return null;
-    const loop = this.analyze(record.className, built.method, built.key);
+    const loop = this.analyze(record.className, built.method, built.key, { forceSaveStates: true });
     if (!loop) return null;
     this.linkLoopEntry(record, loop, built);
     return loop;
@@ -1138,29 +1241,51 @@ class ClosedWorld {
     return this.enterSuspendable(frame, thread, loop.record, args);
   }
 
-  analyze(className, method, key) {
+  analyze(className, method, key, opts = null) {
     const flags = flagsOf(method);
     if (flags.includes('native') || flags.includes('abstract')) return null;
     const code = method.attributes?.find((a) => a.type === 'code')?.code;
     if (!code) return this.reject(key, 'no-code');
+    const items = code.codeItems || [];
     const table = code.exceptionTable || [];
     let ranges = [];
     if (table.length) {
-      try { ranges = resolveHandlerRanges(code.codeItems, table); } catch { return this.reject(key, 'handler-ranges'); }
-      const end = (code.codeItems || []).length;
+      try { ranges = resolveHandlerRanges(items, table); } catch { return this.reject(key, 'handler-ranges'); }
+      const end = items.length;
       for (const range of ranges) {
         if (range.startItemIdx === undefined || range.startItemIdx === null) return this.reject(key, 'handler-range-start');
         if (range.endItemIdx === undefined || range.endItemIdx === null) range.endItemIdx = end;
       }
     }
-    for (const item of code.codeItems || []) {
-      const op = typeof item.instruction === 'string' ? item.instruction : item.instruction?.op;
+    for (let i = 0; i < items.length; i++) {
+      const inst = items[i].instruction;
+      const op = typeof inst === 'string' ? inst : inst?.op;
       if (REJECT_OPS.has(op)) return this.reject(key, `op:${op}`);
     }
     let fn;
     try {
-      const covered = ranges.length ? (item) => ranges.some((r) => item >= r.startItemIdx && item < r.endItemIdx) : undefined;
-      fn = buildSsa({ codeItems: code.codeItems, exceptionTable: table, method, className }, { slotDefsAt: covered });
+      let covered;
+      if (ranges.length === 1) {
+        const s = ranges[0].startItemIdx, e = ranges[0].endItemIdx;
+        covered = (item, op) => item >= s && item < e && (op === 'frem' || op === 'drem' || mayThrowOp(op));
+      } else if (ranges.length > 1) {
+        const mask = new Uint8Array(items.length);
+        for (let r = 0; r < ranges.length; r++) {
+          const s = Math.max(0, ranges[r].startItemIdx);
+          const e = Math.min(items.length, ranges[r].endItemIdx);
+          mask.fill(1, s, e);
+        }
+        covered = (item, op) => mask[item] === 1 && (op === 'frem' || op === 'drem' || mayThrowOp(op));
+      }
+      const captureSlotState = !!(this.saveStates && (!this.saveMethods || opts?.forceSaveStates || this.saveMethods.has(key)));
+      fn = buildSsa({ codeItems: items, exceptionTable: table, method, className }, {
+        slotDefsAt: covered,
+        handlerEntries: ranges,
+        trackDepthBefore: false,
+        trackStackKinds: false,
+        trackSlotDefs: false,
+        captureSlotState,
+      });
     } catch (error) {
       return this.reject(key, `ssa-error: ${error.message}`);
     }
@@ -1194,7 +1319,7 @@ class ClosedWorld {
     if (record.synchronized && isStatic) {
       const mirror = this.jvm.getClassObjectSync?.(className);
       if (!mirror) return this.reject(key, 'synchronized-static-mirror');
-      record.lockGlobal = this.globalImport(`k:${this.globalImports.size}`, [VT.externref], false, mirror, {kind:'class', name:className});
+      record.lockGlobal = this.globalImport(`kc:${className}`, [VT.externref], false, mirror, {kind:'class', name:className});
     }
     try {
       for (const blockId of fn.reachable) {
@@ -1301,15 +1426,21 @@ class ClosedWorld {
         return;
       case 'ldc': case 'ldc_w': {
         if (typeof imm === 'string' || imm instanceof String) {
-          const value = this.jvm.internString(String(imm));
-          const global = this.globalImport(`k:${this.globalImports.size}`, [VT.externref], false, value, {kind:'string', value:String(imm)});
+          const text = String(imm);
+          const key = `ks:${text}`;
+          const global = this.globalImports.has(key) ? key
+            : this.globalImport(key, [VT.externref], false, this.jvm.internString(text), {kind:'string', value:text});
           plan.set(node.id, { kind: 'constant-global', global });
           return;
         }
         if (Array.isArray(imm) && imm[0] === 'Class') {
-          const mirror = this.jvm.getClassObjectSync?.(imm[1]);
-          if (!mirror) throw new Unsupported(`ldc-class: ${imm[1]}`);
-          const global = this.globalImport(`k:${this.globalImports.size}`, [VT.externref], false, mirror, {kind:'class', name:imm[1]});
+          const key = `kc:${imm[1]}`;
+          let global = key;
+          if (!this.globalImports.has(key)) {
+            const mirror = this.jvm.getClassObjectSync?.(imm[1]);
+            if (!mirror) throw new Unsupported(`ldc-class: ${imm[1]}`);
+            global = this.globalImport(key, [VT.externref], false, mirror, {kind:'class', name:imm[1]});
+          }
           plan.set(node.id, { kind: 'constant-global', global });
           return;
         }
@@ -1359,7 +1490,7 @@ class ClosedWorld {
         // A guest native (JNI registry): the interpreter's invoke resolves it.
         const siteId = this.sites.push({ where, target: `${owner}.${name}${descriptor}`,
           invoke: { op, imm: node.imm, className: record.className, argKinds, returnKind } }) - 1;
-        record.plan.set(node.id, { kind: 'import', fn: this.bytecodeInvokeImport(siteId), argKinds, initClass });
+        record.plan.set(node.id, { kind: 'bytecode-invoke', fn: this.bytecodeInvokeImport(argKinds, returnKind), siteId, argKinds, initClass });
         return;
       }
       const calleeKey = `${target.owner}.${name}${descriptor}`;
@@ -1372,22 +1503,44 @@ class ClosedWorld {
     // concrete guest classes; host receivers allowed when the static type
     // admits JRE instances.
     const hostCapable = !this.isGuestClass(owner);
-    const arms = new Map();
-    for (const { name: className, id } of this.subclassIds(owner)) {
-      const impl = this.resolveVirtual(className, name, descriptor);
-      if (!impl) throw new Unsupported(`virtual-unresolved: ${className}.${name}${descriptor}`);
-      let fn;
-      if (impl.native) {
-        this.rejectAsyncNative(impl.native, `${impl.owner}.${name}${descriptor}`);
-        fn = this.nativeImport(`native:${impl.owner}.${name}${descriptor}`, impl.native, descriptor, true);
-      } else {
-        if (!this.isGuestClass(impl.owner)) throw new Unsupported(`virtual-nonguest: ${impl.owner}.${name}`);
-        fn = `m:${impl.owner}.${name}${descriptor}`;
-        record.calls.add(`${impl.owner}.${name}${descriptor}`);
+    this._ensureHierarchyCaches();
+    const armsKey = `${owner}\0${name}\0${descriptor}`;
+    let resolvedArms = this._virtualArmsCache.get(armsKey);
+    if (!resolvedArms) {
+      const arms = new Map();
+      const calls = [];
+      let asyncSites = 0;
+      let errorMessage = null;
+      const subclasses = this._subclassIdsRef(owner);
+      for (let i = 0; i < subclasses.length; i++) {
+        const { name: className, id } = subclasses[i];
+        const impl = this.resolveVirtual(className, name, descriptor);
+        if (!impl) { errorMessage = `virtual-unresolved: ${className}.${name}${descriptor}`; break; }
+        let fn;
+        if (impl.native) {
+          if (impl.native.constructor && impl.native.constructor.name === 'AsyncFunction') {
+            if (!this.optimisticAsync) { errorMessage = `async-native: ${impl.owner}.${name}${descriptor}`; break; }
+            asyncSites++;
+          }
+          fn = this.nativeImport(`native:${impl.owner}.${name}${descriptor}`, impl.native, descriptor, true);
+        } else {
+          if (!this.isGuestClass(impl.owner)) { errorMessage = `virtual-nonguest: ${impl.owner}.${name}`; break; }
+          const calleeKey = `${impl.owner}.${name}${descriptor}`;
+          fn = `m:${calleeKey}`;
+          if (!arms.has(fn)) calls.push(calleeKey);
+        }
+        let ids = arms.get(fn);
+        if (!ids) { ids = []; arms.set(fn, ids); }
+        ids.push(id);
       }
-      if (!arms.has(fn)) arms.set(fn, []);
-      arms.get(fn).push(id);
+      resolvedArms = errorMessage
+        ? { errorMessage }
+        : { targets: [...arms].map(([fn, classIds]) => ({ fn, classIds })), calls, asyncSites };
+      this._virtualArmsCache.set(armsKey, resolvedArms);
     }
+    if (resolvedArms.errorMessage) throw new Unsupported(resolvedArms.errorMessage);
+    if (resolvedArms.asyncSites) this.optimisticAsyncSites = (this.optimisticAsyncSites || 0) + resolvedArms.asyncSites;
+    for (let i = 0; i < resolvedArms.calls.length; i++) record.calls.add(resolvedArms.calls[i]);
     // Every arm resolves to a known implementation. A wide class hierarchy
     // changes dispatch size, not whether the caller can execute in Wasm.
     const siteId = this.sites.push({ where, target: `${owner}.${name}${descriptor}`,
@@ -1395,7 +1548,7 @@ class ClosedWorld {
     // With JSPI, a receiver the module has no code for (a class newer than
     // the module, a lambda, any host object without a native) runs this very
     // instruction in an ordinary frame while the caller is parked.
-    const fallbackFn = this.jspi ? this.bytecodeInvokeImport(siteId) : null;
+    const fallbackFn = this.jspi ? this.bytecodeInvokeImport(argKinds, returnKind) : null;
     let hostFn = null;
     if (hostCapable) {
       // The static owner's own native (if any) is what most host receivers run.
@@ -1408,18 +1561,20 @@ class ClosedWorld {
     }
     record.plan.set(node.id, {
       kind: 'virtual', argKinds, returnKind, siteId, hostFn, fallbackFn,
-      targets: [...arms].map(([fn, classIds]) => ({ fn, classIds })),
+      targets: resolvedArms.targets,
     });
   }
 
   virtualHostImport(owner, name, descriptor, argKinds, returnKind, siteId, fallbackFn) {
+    const key = `vhost:${owner}.${name}${descriptor}`;
+    if (this.imports.has(key)) return key;
     const { params } = parseMethodDescriptor(descriptor);
     const world = this;
     const { resolveVirtualHost } = this;
     const { runtimeClassName } = (this.objectInstructions ||= require('../../instructions/object'));
     // Resolution depends only on the receiver's class.
     const byClass = new Map();
-    return this.siteImport(`vhost:${owner}.${name}${descriptor}`, argKinds.map((k) => WT[k]),
+    return this.siteImport(key, argKinds.map((k) => WT[k]),
       returnKind === 'V' ? [] : [WT[returnKind]], (...wasmArgs) => {
         const receiver = world.runtime.toJs(wasmArgs[0]);
         if (receiver === null || receiver === undefined) throw { type: 'java/lang/NullPointerException', message: null };
@@ -1483,11 +1638,13 @@ class ClosedWorld {
     return this.jvm._jreFindMethod('java/lang/Object', name, descriptor) || null;
   }
 
-  bytecodeInvokeImport(siteId) {
-    const { argKinds, returnKind } = this.sites[siteId].invoke;
+  bytecodeInvokeImport(argKinds, returnKind) {
     const world = this;
-    return this.siteImport(`vslow:${siteId}`, argKinds.map((k) => WT[k]), returnKind === 'V' ? [] : [WT[returnKind]],
-      (...wasmArgs) => world.parkBytecodeInvoke(siteId, wasmArgs), {kind:'bytecode-invoke', siteId});
+    const key = `vslow:${argKinds.join('')}:${returnKind}`;
+    if (this.imports.has(key)) return key;
+    return this.siteImport(key, [VT.i32, ...argKinds.map((k) => WT[k])], returnKind === 'V' ? [] : [WT[returnKind]],
+      (siteId, ...wasmArgs) => world.parkBytecodeInvoke(siteId, wasmArgs),
+      { kind: 'bytecode-invoke', argKinds, returnKind });
   }
 
   // Park, then run the site's own invoke instruction in a one-instruction
@@ -1534,33 +1691,40 @@ class ClosedWorld {
       plan.knownClassLimit = this.knownClassLimit;
       const classType = this.classTypes.get(target);
       if (classType) return { ...plan, structType: classType.key };
-      const classIds = this.subclassIds(target).map((c) => c.id);
+      const classIds = this._subclassIdsRef(target).map((c) => c.id);
       if (classIds.length <= 32) return { ...plan, classIds };
     }
     return plan;
   }
 
   instanceOfImport(target) {
+    const key = `isa:${target}`;
+    if (this.imports.has(key)) return key;
     const jvm = this.jvm, runtime = this.runtime;
-    const { runtimeClassName } = require('../../instructions/object');
-    return this.siteImport(`isa:${target}`, [VT.anyref], [VT.i32], (value) => {
+    const { runtimeClassName } = (this.objectInstructions ||= require('../../instructions/object'));
+    return this.siteImport(key, [VT.anyref], [VT.i32], (value) => {
       const object = runtime.toJs(value);
       return object !== null && object !== undefined && jvm.isInstanceOfSync(runtimeClassName(object), target) ? 1 : 0;
     }, {kind:'instanceof', target});
   }
 
   allocationImport(kind, name, dims = 1) {
+    const key = kind === 'object' ? `new:${name}`
+      : kind === 'primitive' ? `newarray:${name}`
+      : kind === 'reference' ? `anewarray:${name}`
+      : kind === 'multi' ? `multianewarray:${name}:${dims}` : null;
+    if (key && this.imports.has(key)) return key;
     const binding = {kind:'allocation', allocation:kind, name, dims};
-    if (kind === 'object') return this.siteImport(`new:${name}`, [], [VT.anyref],
+    if (kind === 'object') return this.siteImport(key, [], [VT.anyref],
       () => this.runtime.toWasm(this.jit.allocateObject(name)), binding);
     if (kind === 'primitive') {
       const desc = {boolean:'[Z', byte:'[B', char:'[C', short:'[S', int:'[I', long:'[J', float:'[F', double:'[D'}[name];
-      return this.siteImport(`newarray:${name}`, [VT.i32], [VT.anyref],
+      return this.siteImport(key, [VT.i32], [VT.anyref],
         count => this.runtime.newPrimitiveArray(desc,count), binding);
     }
-    if (kind === 'reference') return this.siteImport(`anewarray:${name}`, [VT.i32], [VT.anyref],
+    if (kind === 'reference') return this.siteImport(key, [VT.i32], [VT.anyref],
       count => this.runtime.toWasm(require('../../instructions/object').allocReferenceArray(this.jvm,name,count)), binding);
-    if (kind === 'multi') return this.siteImport(`multianewarray:${name}:${dims}`, new Array(dims).fill(VT.i32), [VT.anyref],
+    if (kind === 'multi') return this.siteImport(key, new Array(dims).fill(VT.i32), [VT.anyref],
       (...counts) => this.runtime.toWasm(require('../../instructions/object').allocMultiArray(this.jvm,name,counts)), binding);
     throw new Error('Unknown cached allocation: '+kind);
   }
@@ -1587,7 +1751,9 @@ class ClosedWorld {
   // Resolved primitive fields on a typed spilled object need no interpreter lookup.
   primitiveSpillFieldImport(op, field, valueKind) {
     const key = field.key, put = op === 'putfield';
-    return this.pureImport(`spillfield:${op}:${key}`, put ? [VT.externref, WT[valueKind]] : [VT.externref],
+    const importKey = `spillfield:${op}:${key}`;
+    if (this.imports.has(importKey)) return importKey;
+    return this.pureImport(importKey, put ? [VT.externref, WT[valueKind]] : [VT.externref],
       put ? [] : [WT[valueKind]], put
         ? (wrapper, value) => { wrapper.fields[key] = value; }
         : wrapper => wrapper.fields[key], {kind:'spill-field', op, key, valueKind});

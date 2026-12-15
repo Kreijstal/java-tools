@@ -1,7 +1,7 @@
 'use strict';
 const {digest}=require('./cacheDigest');
 const {uleb}=require('./wasmBuilder');
-const FORMAT='closed-world-preparation/1';
+const FORMAT='closed-world-preparation/2';
 const SECTION='jvm.closed.preparation';
 // Capture instrumentation increases module size. Bound both individual
 // artifacts and aggregate storage while accommodating larger applications.
@@ -73,6 +73,7 @@ function browserCache() {
 function fingerprint(world) {
   const jvm=world.jvm;
   const classes=Object.entries(jvm.classes).map(([name,data])=>{
+    if (!data.isJreStub && typeof data.classBytesHash === 'string') return [name, false, data.classBytesHash];
     const ast=world.classAst(name);
     return [name,!!data.isJreStub,!data.isJreStub&&ast&&{super:ast.superClassName,interfaces:ast.interfaces,flags:ast.flags,
       items:ast.items.map(item=>item.type==='method'?{method:{name:item.method.name,descriptor:item.method.descriptor,
@@ -162,7 +163,7 @@ function restoreImport(world,spec) {
       return world.nativeImport(key,native,b.descriptor,b.hasReceiver);
     }
     case 'virtual-host':return world.virtualHostImport(b.owner,b.name,b.descriptor,b.argKinds,b.returnKind,b.siteId,b.fallback);
-    case 'bytecode-invoke':return world.bytecodeInvokeImport(b.siteId);
+    case 'bytecode-invoke':return world.bytecodeInvokeImport(b.argKinds,b.returnKind);
     case 'instanceof':return world.instanceOfImport(b.target);
     case 'throw':return world.throwingImport(key,params,results,b.type,b.message);
     case 'spill-field':return world.primitiveSpillFieldImport(b.op,{key:b.key},b.valueKind);

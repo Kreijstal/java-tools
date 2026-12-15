@@ -16,22 +16,97 @@ class ClassDataStrings {
   }
 
   share(root) {
-    const seen = new WeakSet();
+    if (this.maxEntries === 0) return root;
+    const seen = new Set();
     const pending = [root];
+    const values = this.values;
+    const maxLength = this.maxLength;
+    const maxEntries = this.maxEntries;
     while (pending.length) {
       const object = pending.pop();
       if (!object || typeof object !== "object" || seen.has(object)) continue;
+      if (Array.isArray(object)) {
+        seen.add(object);
+        for (let i = 0, n = object.length; i < n; i++) {
+          const value = object[i];
+          if (typeof value === "string") {
+            if (value.length <= maxLength) {
+              const shared = values.get(value);
+              if (shared !== undefined) object[i] = shared;
+              else if (values.size < maxEntries) values.set(value, value);
+            }
+          } else if (value && typeof value === "object") {
+            pending.push(value);
+          }
+        }
+        continue;
+      }
       // Class ASTs and constant pools contain plain records and arrays. Leave
       // binary buffers and other transport objects untouched.
-      const prototype = Object.getPrototypeOf(object);
-      if (!Array.isArray(object) && prototype !== Object.prototype && prototype !== null) continue;
+      const ctor = object.constructor;
+      if (ctor !== Object) {
+        const prototype = Object.getPrototypeOf(object);
+        if (prototype !== Object.prototype && prototype !== null) continue;
+      }
       seen.add(object);
-      for (const key of Object.keys(object)) {
+      for (const key in object) {
+        if (ctor !== Object && !Object.prototype.hasOwnProperty.call(object, key)) continue;
         const value = object[key];
-        if (typeof value === "string" && value.length <= this.maxLength) {
-          if (this.values.has(value)) object[key] = this.values.get(value);
-          else if (this.values.size < this.maxEntries) this.values.set(value, value);
-        } else if (value && typeof value === "object") pending.push(value);
+        if (typeof value === "string") {
+          if (value.length <= maxLength) {
+            const shared = values.get(value);
+            if (shared !== undefined) object[key] = shared;
+            else if (values.size < maxEntries) values.set(value, value);
+          }
+        } else if (value && typeof value === "object") {
+          pending.push(value);
+        }
+      }
+    }
+    return root;
+  }
+
+  // Fast acyclic traversal for freshly parsed class trees (no WeakSet/Set overhead).
+  shareTree(root) {
+    if (this.maxEntries === 0) return root;
+    const pending = [root];
+    const values = this.values;
+    const maxLength = this.maxLength;
+    const maxEntries = this.maxEntries;
+    while (pending.length) {
+      const object = pending.pop();
+      if (Array.isArray(object)) {
+        for (let i = 0, n = object.length; i < n; i++) {
+          const value = object[i];
+          if (typeof value === "string") {
+            if (value.length <= maxLength) {
+              const shared = values.get(value);
+              if (shared !== undefined) object[i] = shared;
+              else if (values.size < maxEntries) values.set(value, value);
+            }
+          } else if (value && typeof value === "object") {
+            pending.push(value);
+          }
+        }
+        continue;
+      }
+      const ctor = object.constructor;
+      if (ctor !== Object) {
+        const prototype = Object.getPrototypeOf(object);
+        if (prototype !== Object.prototype && prototype !== null) continue;
+      }
+      for (const key in object) {
+        if (ctor !== Object && !Object.prototype.hasOwnProperty.call(object, key)) continue;
+        const value = object[key];
+        if (typeof value === "string") {
+          if (value.length <= maxLength) {
+            const shared = values.get(value);
+            if (shared !== undefined) object[key] = shared;
+            else if (values.size < maxEntries) values.set(value, value);
+          }
+        } else if (value && typeof value === "object") {
+          pending.push(value);
+        }
       }
     }
     return root;

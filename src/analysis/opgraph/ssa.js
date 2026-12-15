@@ -15,6 +15,7 @@ const {
   kindedStackEffect,
   normalizeInstruction,
   parseLocalOperation,
+  mayThrowOp,
 } = require('./stackEffects');
 const {
   CONFLICT,
@@ -26,8 +27,22 @@ const {
 const { analyzeReferenceFacts } = require('./referenceFacts');
 
 const LETTER_KIND = { i: 'I', l: 'J', f: 'F', d: 'D', a: 'A' };
-const LOCAL_LOAD = /^[ilfda]load$/;
-const LOCAL_STORE = /^[ilfda]store$/;
+const LOCAL_SHORT = Object.create(null);
+const LOCAL_INDEXED = Object.create(null);
+for (const prefix of ['iload', 'lload', 'fload', 'dload', 'aload']) {
+  const kind = LETTER_KIND[prefix[0]];
+  LOCAL_INDEXED[prefix] = { base: prefix, kind, isLoad: true };
+  for (let i = 0; i <= 3; i++) {
+    LOCAL_SHORT[`${prefix}_${i}`] = Object.freeze({ base: prefix, index: i, kind, isLoad: true });
+  }
+}
+for (const prefix of ['istore', 'lstore', 'fstore', 'dstore', 'astore']) {
+  const kind = LETTER_KIND[prefix[0]];
+  LOCAL_INDEXED[prefix] = { base: prefix, kind, isLoad: false };
+  for (let i = 0; i <= 3; i++) {
+    LOCAL_SHORT[`${prefix}_${i}`] = Object.freeze({ base: prefix, index: i, kind, isLoad: false });
+  }
+}
 
 // Krakatau renders wide-prefixed instructions as {op:'wide', arg:'iinc 8 128'}
 // (inner mnemonic + operands in one string); unwrap to the inner form.
@@ -50,13 +65,21 @@ function iincOperands(instruction) {
   return { slot: Number(arg[0]), delta: Number(arg[1]) };
 }
 
-// parseLocalOperation parses ANY op with an index-like arg (ldc included);
-// only accept real local load/store bases here.
-function localOperation(normalized, original) {
-  const parsed = parseLocalOperation(normalized, original);
-  if (!parsed || !Number.isInteger(parsed.index) || parsed.index < 0) return null;
-  if (LOCAL_LOAD.test(parsed.base)) return { ...parsed, isLoad: true };
-  if (LOCAL_STORE.test(parsed.base)) return { ...parsed, isLoad: false };
+// Fast O(1) local load/store classifier.
+function localOperation(instruction) {
+  const op = instruction && instruction.op;
+  if (!op) return null;
+  const short = LOCAL_SHORT[op];
+  if (short !== undefined) return short;
+  const indexed = LOCAL_INDEXED[op];
+  if (indexed !== undefined) {
+    const arg = instruction.arg;
+    const index = typeof arg === 'number' ? arg : Number.parseInt(arg, 10);
+    if (Number.isInteger(index) && index >= 0) {
+      return { base: indexed.base, index, kind: indexed.kind, isLoad: indexed.isLoad };
+    }
+    return null;
+  }
   return null;
 }
 
@@ -111,26 +134,45 @@ function buildSsaOrThrow(input, options) {
   const exceptionTable = (input && input.exceptionTable) || [];
   const method = input && input.method;
 
-  const labelToItem = new Map();
-  const pcToItem = new Map();
-  items.forEach((item, index) => {
-    if (item && item.labelDef) labelToItem.set(trim(item.labelDef), index);
-    if (item && typeof item.pc === 'number') pcToItem.set(item.pc, index);
-  });
+  let handlerEntries = options.handlerEntries;
+  if (!handlerEntries) {
+    if (exceptionTable.length) {
+      const labelToItem = new Map();
+      const pcToItem = new Map();
+      for (let index = 0; index < items.length; index++) {
+        const item = items[index];
+        if (!item) continue;
+        if (item.labelDef) labelToItem.set(trim(item.labelDef), index);
+        if (typeof item.pc === 'number') pcToItem.set(item.pc, index);
+      }
+      handlerEntries = resolveHandlers(exceptionTable, labelToItem, pcToItem);
+    } else {
+      handlerEntries = [];
+    }
+  }
 
-  const handlerEntries = resolveHandlers(exceptionTable, labelToItem, pcToItem);
+  // Normalize and unwrap wide instructions once for all SSA phases.
+  const normInsts = new Array(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const raw = items[i] && items[i].instruction;
+    if (!raw) { normInsts[i] = null; continue; }
+    const norm = typeof raw === 'string' ? { op: raw } : (typeof raw === 'object' && raw.op ? raw : null);
+    normInsts[i] = norm && norm.op === 'wide' ? unwrapWide(norm) : norm;
+  }
 
   const cfg = options.cfg || buildCfgFromCode(
     items,
-    handlerEntries.map((h) => h.handlerLabel).filter(Boolean),
-    handlerEntries.flatMap((h) => [h.handlerPc, h.startPc, h.endPc]).filter((pc) => pc != null),
+    handlerEntries.length ? handlerEntries.map((h) => h.handlerLabel).filter(Boolean) : [],
+    handlerEntries.length ? handlerEntries.flatMap((h) => [h.handlerPc, h.startPc, h.endPc]).filter((pc) => pc != null) : [],
   );
   if (!cfg) reject('empty or malformed code');
 
   const blockOfItem = new Map();
-  cfg.blocks.forEach((block, id) => {
-    for (const itemIdx of block.insns) blockOfItem.set(itemIdx, id);
-  });
+  if (handlerEntries.length) {
+    cfg.blocks.forEach((block, id) => {
+      for (const itemIdx of block.insns) blockOfItem.set(itemIdx, id);
+    });
+  }
 
   const handlerBlocks = new Map(); // blockId -> [handler entries]
   for (const handler of handlerEntries) {
@@ -151,13 +193,12 @@ function buildSsaOrThrow(input, options) {
   }
 
   const rpo = reversePostorder(cfg, roots, reachable);
-  const rpoIndex = new Map(rpo.map((blockId, index) => [blockId, index]));
 
   // Phase A: entry-stack kind shapes. Kinds either agree at joins or the
   // bytecode is invalid — no lattice iteration needed, one pass + checks.
-  const entryShapes = computeEntryShapes(cfg, items, rpo, preds, handlerBlocks);
+  const entryShapes = computeEntryShapes(cfg, normInsts, rpo, preds, handlerBlocks);
 
-  const { paramValues, paramSlots, localsSize } = layoutParams(method, items);
+  const { paramValues, paramSlots, localsSize } = layoutParams(method, normInsts);
 
   const fn = {
     method: method || null,
@@ -192,26 +233,27 @@ function buildSsaOrThrow(input, options) {
     || (blockId === cfg.entry && blocks[blockId].predIds.length >= 1);
 
   // Pre-create entry values for every reachable block.
-  const entryLocals = new Map(); // blockId -> Map(slot -> IrValue)
-  for (const blockId of rpo) {
+  const entryLocals = new Array(cfg.n); // blockId -> Array(localsSize)
+  for (let ri = 0; ri < rpo.length; ri++) {
+    const blockId = rpo[ri];
     const block = blocks[blockId];
     if (block.isHandlerEntry) {
       const caught = makeValue('caught_exception', 'A');
       caught.block = blockId;
       block.entryStack = [caught];
       block.body.push(caught);
-      const locals = new Map();
+      const locals = new Array(localsSize);
       for (let slot = 0; slot < localsSize; slot += 1) {
         const opaque = makeValue('handler_local', null, [], { slot });
         opaque.block = blockId;
-        locals.set(slot, opaque);
+        locals[slot] = opaque;
       }
-      entryLocals.set(blockId, locals);
+      entryLocals[blockId] = locals;
     } else if (blockId === cfg.entry && block.predIds.length === 0) {
       block.entryStack = [];
-      const locals = new Map();
-      paramValues.forEach((param, index) => locals.set(paramSlots[index], param));
-      entryLocals.set(blockId, locals);
+      const locals = new Array(localsSize);
+      for (let i = 0; i < paramValues.length; i++) locals[paramSlots[i]] = paramValues[i];
+      entryLocals[blockId] = locals;
     } else if (isJoin(blockId)) {
       const shape = entryShapes.get(blockId) || [];
       block.entryStack = shape.map((kind, depth) => {
@@ -221,50 +263,63 @@ function buildSsaOrThrow(input, options) {
         block.phis.push(phi);
         return phi;
       });
-      const locals = new Map();
+      const locals = new Array(localsSize);
       for (let slot = 0; slot < localsSize; slot += 1) {
         const phi = makeValue('phi', null, [], { slot });
         phi.block = blockId;
         phi.origin = { slot };
         block.phis.push(phi);
-        locals.set(slot, phi);
+        locals[slot] = phi;
       }
       if (blockId === cfg.entry) {
         // Loop back to the method entry: parameters join with the back edge.
-        block.entryParamSeed = new Map();
-        paramValues.forEach((param, index) => block.entryParamSeed.set(paramSlots[index], param));
+        const seed = new Array(localsSize);
+        for (let i = 0; i < paramValues.length; i++) seed[paramSlots[i]] = paramValues[i];
+        block.entryParamSeed = seed;
       }
-      entryLocals.set(blockId, locals);
+      entryLocals[blockId] = locals;
     }
     // Single-pred blocks inherit at simulation time.
   }
 
   // Phase B: simulate each block over IrValues.
-  for (const blockId of rpo) {
+  const trackDepthBefore = options.trackDepthBefore !== false;
+  const trackStackKinds = options.trackStackKinds !== false;
+  const captureSlotState = options.captureSlotState !== false;
+  const trackSlotDefs = options.trackSlotDefs !== false;
+  const localsOutByBlock = new Array(cfg.n);
+  for (let ri = 0; ri < rpo.length; ri++) {
+    const blockId = rpo[ri];
     const block = blocks[blockId];
     let stack;
     let locals;
-    if (entryLocals.has(blockId)) {
+    const preset = entryLocals[blockId];
+    if (preset !== undefined) {
       stack = block.entryStack.slice();
-      locals = new Map(entryLocals.get(blockId));
+      locals = preset.slice();
     } else {
       const predId = block.predIds[0];
       const pred = blocks[predId];
       if (pred.exitStack === null) reject('predecessor not simulated before successor');
       stack = pred.exitStack.slice();
-      locals = new Map(pred.slotDefsOut);
+      locals = localsOutByBlock[predId].slice();
       block.entryStack = stack.slice();
     }
-    block.slotDefsIn = new Map(locals);
+    if (trackSlotDefs) block.slotDefsIn = arrayToSlotMap(locals);
 
     simulateBlock({
-      fn, cfg, items, block, stack, locals, makeValue, imposeKind,
+      fn, cfg, items, normInsts, block, stack, locals, makeValue, imposeKind,
       captureOperandStack: options.captureOperandStack,
       slotDefsAt: options.slotDefsAt,
+      trackDepthBefore,
+      trackStackKinds,
+      captureSlotState,
+      trackSlotDefs,
     });
+    localsOutByBlock[blockId] = locals;
   }
 
-  fillPhiArgs(blocks, rpo, isJoin, makeValue, paramSlots);
+  fillPhiArgs(blocks, rpo, isJoin, makeValue, localsOutByBlock);
   pruneTrivialPhis(fn);
   recordUses(fn);
 
@@ -288,11 +343,25 @@ function imposeKind(value, kind, what) {
   reject(`${what} expects ${kind} but value ${value.id} is ${value.kind}`);
 }
 
+function arrayToSlotMap(locals) {
+  const map = new Map();
+  for (let i = 0; i < locals.length; i++) {
+    const v = locals[i];
+    if (v !== undefined) map.set(i, v);
+  }
+  return map;
+}
+
 function simulateBlock(context) {
-  const { fn, cfg, items, block, stack, locals, makeValue, captureOperandStack } = context;
+  const { fn, cfg, items, normInsts, block, stack, locals, makeValue, captureOperandStack,
+    trackDepthBefore, trackStackKinds, captureSlotState, trackSlotDefs, slotDefsAt } = context;
   const blockId = block.id;
+  const cfgInsns = cfg.blocks[blockId].insns;
+  const lastInsnIdx = cfgInsns[cfgInsns.length - 1];
+  const cfgTermIsReturn = Boolean(cfg.term[blockId] && cfg.term[blockId].kind === 'return');
 
   const popValues = (slots, what) => {
+    if (slots === 0) return [];
     const popped = [];
     let remaining = slots;
     while (remaining > 0) {
@@ -303,49 +372,55 @@ function simulateBlock(context) {
       popped.push(value);
       remaining -= width;
     }
-    return popped.reverse(); // argument order, deepest first
+    if (popped.length > 1) popped.reverse(); // argument order, deepest first
+    return popped;
   };
 
-  for (const itemIdx of cfg.blocks[blockId].insns) {
+  for (let ii = 0; ii < cfgInsns.length; ii++) {
+    const itemIdx = cfgInsns[ii];
     const item = items[itemIdx];
-    const instruction = unwrapWide(normalizeInstruction(item.instruction));
+    const instruction = normInsts[itemIdx];
     const op = instruction && instruction.op;
     if (!op) continue;
-    fn.depthBefore.set(itemIdx, stack.reduce((total, v) => total + (kindWidth(v.kind) || 1), 0));
+    if (trackDepthBefore) {
+      let depth = 0;
+      for (let si = 0; si < stack.length; si++) depth += kindWidth(stack[si].kind) || 1;
+      fn.depthBefore.set(itemIdx, depth);
+    }
     // Exception-handler consumers need every local's reaching def at a
     // throwing instruction inside a protected range (its handler reads them).
-    if (context.slotDefsAt && context.slotDefsAt(itemIdx)) {
-      (fn.slotDefsBefore ||= new Map()).set(itemIdx, new Map(locals));
+    if (slotDefsAt && slotDefsAt(itemIdx, op)) {
+      (fn.slotDefsBefore ||= new Map()).set(itemIdx, arrayToSlotMap(locals));
     }
-    fn.stackKindsBefore.set(itemIdx, stack.map((value) => value.kind));
+    if (trackStackKinds) {
+      fn.stackKindsBefore.set(itemIdx, stack.map((value) => value.kind));
+    }
 
-    const local = localOperation(instruction, instruction);
+    const local = localOperation(instruction);
     if (local && local.isLoad) {
-      const kind = LETTER_KIND[local.base[0]];
-      const value = locals.get(local.index);
+      const value = locals[local.index];
       if (!value || value.op === 'undef') reject(`load of undefined local ${local.index}`);
-      imposeKind(value, kind, op);
+      imposeKind(value, local.kind, op);
       stack.push(value);
       continue;
     }
     if (local && !local.isLoad) {
-      const kind = LETTER_KIND[local.base[0]];
-      const [value] = popValues(kindWidth(kind), op);
-      imposeKind(value, kind, op);
-      locals.set(local.index, value);
-      if (kindWidth(kind) === 2) locals.delete(local.index + 1);
+      const [value] = popValues(kindWidth(local.kind), op);
+      imposeKind(value, local.kind, op);
+      locals[local.index] = value;
+      if (kindWidth(local.kind) === 2) locals[local.index + 1] = undefined;
       continue;
     }
     if (op === 'iinc') {
       const { slot, delta } = iincOperands(instruction);
       if (!Number.isInteger(slot)) reject('unparseable iinc');
-      const previous = locals.get(slot);
+      const previous = locals[slot];
       if (!previous || previous.op === 'undef') reject('iinc of undefined local');
       imposeKind(previous, 'I', op);
       const value = makeValue('iinc', 'I', [previous], { slot, delta });
       annotate(value, blockId, itemIdx, item);
       block.body.push(value);
-      locals.set(slot, value);
+      locals[slot] = value;
       continue;
     }
 
@@ -357,7 +432,7 @@ function simulateBlock(context) {
       continue;
     }
 
-    const terminal = effect.terminator || cfgTermOp(cfg, block, itemIdx);
+    const terminal = effect.terminator || (itemIdx === lastInsnIdx && cfgTermIsReturn);
     const args = popValues(effect.popSlots || 0, op);
 
     if (terminal || isBranch(op)) {
@@ -365,7 +440,7 @@ function simulateBlock(context) {
       annotateTermThrow(block, op);
       if (block.term.mayThrow) {
         block.term.itemIdx = itemIdx;
-        block.term.slotState = new Map(locals);
+        if (captureSlotState) block.term.slotState = arrayToSlotMap(locals);
       }
       continue;
     }
@@ -379,8 +454,8 @@ function simulateBlock(context) {
         // Locals reaching a throwing op: an exception handler observes the
         // frame's locals as of the throw, so backends that catch in compiled
         // code need this exact state to spill (operand stack is discarded).
-        if (effect.mayThrow) {
-          node.slotState = new Map(locals);
+        if (effect.mayThrow && captureSlotState) {
+          node.slotState = arrayToSlotMap(locals);
           // Retrying an operation also needs the operand prefix, which an
           // exception alone discards. Consumers request extra retry sites
           // selectively; ordinary SSA users do not retain these snapshots.
@@ -398,8 +473,8 @@ function simulateBlock(context) {
     annotate(value, blockId, itemIdx, item);
     if (effect.essential || effect.mayThrow) {
       value.effects = { mayThrow: effect.mayThrow };
-      if (effect.mayThrow) {
-        value.slotState = new Map(locals);
+      if (effect.mayThrow && captureSlotState) {
+        value.slotState = arrayToSlotMap(locals);
         if (op.startsWith('invoke') || captureOperandStack?.(op, itemIdx)) value.stackUnder = stack.slice();
       }
       block.body.push(value);
@@ -411,7 +486,7 @@ function simulateBlock(context) {
 
   if (!block.term) block.term = { ...cfg.term[blockId], insnOp: null, args: [] };
   block.exitStack = stack;
-  block.slotDefsOut = locals;
+  if (trackSlotDefs) block.slotDefsOut = arrayToSlotMap(locals);
 }
 
 function annotate(value, blockId, itemIdx, item) {
@@ -424,8 +499,14 @@ function annotateTermThrow(block, op) {
   if (op === 'athrow') block.term.mayThrow = true;
 }
 
+const BRANCH_OPS_SET = new Set([
+  'ifeq', 'ifne', 'iflt', 'ifge', 'ifgt', 'ifle', 'ifnull', 'ifnonnull',
+  'if_icmpeq', 'if_icmpne', 'if_icmplt', 'if_icmpge', 'if_icmpgt', 'if_icmple',
+  'if_acmpeq', 'if_acmpne', 'goto', 'goto_w', 'tableswitch', 'lookupswitch',
+]);
+
 function isBranch(op) {
-  return /^(if|goto|tableswitch|lookupswitch)/.test(op);
+  return BRANCH_OPS_SET.has(op);
 }
 
 function cfgTermOp(cfg, block, itemIdx) {
@@ -435,14 +516,18 @@ function cfgTermOp(cfg, block, itemIdx) {
 }
 
 function applySpecial(stack, special, op) {
+  const len = stack.length;
+  // Copies alias the same IrValue — dup is not a computation in SSA.
+  if (special === 'dup') {
+    if (len < 1) reject(`stack underflow at ${op}`);
+    stack.push(stack[len - 1]);
+    return;
+  }
   const take = (count) => {
     if (stack.length < count) reject(`stack underflow at ${op}`);
     return stack.splice(stack.length - count, count);
   };
-  // Copies alias the same IrValue — dup is not a computation in SSA.
-  if (special === 'dup') {
-    const [v1] = take(1); stack.push(v1, v1);
-  } else if (special === 'dup_x1') {
+  if (special === 'dup_x1') {
     const [v2, v1] = take(2); stack.push(v1, v2, v1);
   } else if (special === 'dup_x2') {
     const [v3, v2, v1] = take(3); stack.push(v1, v3, v2, v1);
@@ -473,31 +558,50 @@ function applySpecial(stack, special, op) {
   }
 }
 
-function fillPhiArgs(blocks, rpo, isJoin, makeValue, paramSlots) {
-  const undefValue = () => {
-    const value = makeValue('undef', null);
-    return value;
-  };
-  for (const blockId of rpo) {
+function fillPhiArgs(blocks, rpo, isJoin, makeValue, localsOutByBlock) {
+  const undefValue = () => makeValue('undef', null);
+  for (let ri = 0; ri < rpo.length; ri++) {
+    const blockId = rpo[ri];
     const block = blocks[blockId];
     if (!isJoin(blockId) || block.isHandlerEntry) continue;
-    const sources = block.predIds.map((predId) => blocks[predId]);
+    const predIds = block.predIds;
+    const numPreds = predIds.length;
     const seed = block.entryParamSeed || null;
-    for (const phi of block.phis) {
+    const phis = block.phis;
+    for (let pi = 0; pi < phis.length; pi++) {
+      const phi = phis[pi];
       if (phi.origin.stackDepth !== undefined) {
         const depth = phi.origin.stackDepth;
-        phi.args = sources.map((pred) => {
+        const args = new Array(seed ? numPreds + 1 : numPreds);
+        let offset = 0;
+        if (seed) {
+          const s = block.entryStackSeed ? block.entryStackSeed[depth] : null;
+          if (!s) reject('entry loop with non-empty stack');
+          args[offset++] = s;
+        }
+        for (let j = 0; j < numPreds; j++) {
+          const pred = blocks[predIds[j]];
           const value = pred.exitStack && pred.exitStack[depth];
           if (!value) reject('phi predecessor missing stack value');
-          return value;
-        });
-        if (seed) phi.args.unshift(block.entryStackSeed ? block.entryStackSeed[depth] : null);
-        if (phi.args.some((arg) => !arg)) reject('entry loop with non-empty stack');
+          args[offset++] = value;
+        }
+        phi.args = args;
       } else {
         const slot = phi.origin.slot;
-        phi.args = sources.map((pred) => pred.slotDefsOut.get(slot) || undefValue());
-        if (seed) phi.args.unshift(seed.get(slot) || undefValue());
-        const merged = phi.args.reduce((kind, arg) => mergeKind(kind, arg.kind), null);
+        const args = new Array(seed ? numPreds + 1 : numPreds);
+        let offset = 0;
+        let merged = null;
+        if (seed) {
+          const v = seed[slot] || undefValue();
+          args[offset++] = v;
+          merged = mergeKind(merged, v.kind);
+        }
+        for (let j = 0; j < numPreds; j++) {
+          const v = localsOutByBlock[predIds[j]][slot] || undefValue();
+          args[offset++] = v;
+          merged = mergeKind(merged, v.kind);
+        }
+        phi.args = args;
         if (phi.kind === null) {
           phi.kind = merged;
           if (merged !== null) phi.kindMerged = true;
@@ -506,7 +610,7 @@ function fillPhiArgs(blocks, rpo, isJoin, makeValue, paramSlots) {
         }
       }
     }
-    if (seed) block.predIds = ['entry', ...block.predIds];
+    if (seed) block.predIds = ['entry', ...predIds];
   }
 
   // The pass above visits blocks once in RPO, so a phi whose arguments only
@@ -562,17 +666,38 @@ function pruneTrivialPhis(fn) {
   const replacements = new Map();
   const resolve = (value) => {
     let current = value;
-    while (replacements.has(current)) current = replacements.get(current);
+    let next = replacements.get(current);
+    if (next === undefined) return current;
+    while (next !== undefined) {
+      current = next;
+      next = replacements.get(current);
+    }
+    replacements.set(value, current);
     return current;
   };
+  // Collect only blocks that have phis so repeated iterations skip empty blocks.
+  const phiBlocks = [];
+  for (let i = 0; i < fn.blocks.length; i++) {
+    if (fn.blocks[i].phis.length) phiBlocks.push(fn.blocks[i]);
+  }
   while (changed) {
     changed = false;
-    for (const block of fn.blocks) {
-      for (const phi of block.phis) {
+    for (let bi = 0; bi < phiBlocks.length; bi++) {
+      const phis = phiBlocks[bi].phis;
+      for (let pi = 0; pi < phis.length; pi++) {
+        const phi = phis[pi];
         if (replacements.has(phi)) continue;
-        const distinct = new Set(phi.args.map(resolve).filter((arg) => arg !== phi));
-        if (distinct.size === 1) {
-          replacements.set(phi, [...distinct][0]);
+        const args = phi.args;
+        let unique = null;
+        let multi = false;
+        for (let ai = 0; ai < args.length; ai++) {
+          const arg = resolve(args[ai]);
+          if (arg === phi) continue;
+          if (unique === null) unique = arg;
+          else if (unique !== arg) { multi = true; break; }
+        }
+        if (!multi && unique !== null) {
+          replacements.set(phi, unique);
           changed = true;
         }
       }
@@ -580,36 +705,51 @@ function pruneTrivialPhis(fn) {
   }
   if (replacements.size === 0) return;
   const map = (value) => (value ? resolve(value) : value);
-  for (const value of fn.values) {
-    value.args = value.args.map(map);
+  for (let i = 0; i < fn.values.length; i++) {
+    const value = fn.values[i];
+    const args = value.args;
+    for (let j = 0; j < args.length; j++) if (args[j]) args[j] = resolve(args[j]);
     if (value.slotState) {
       for (const [slot, v] of value.slotState) value.slotState.set(slot, map(v));
     }
-    if (value.stackUnder) value.stackUnder = value.stackUnder.map(map);
+    if (value.stackUnder) {
+      const su = value.stackUnder;
+      for (let j = 0; j < su.length; j++) if (su[j]) su[j] = resolve(su[j]);
+    }
   }
-  for (const block of fn.blocks) {
-    block.phis = block.phis.filter((phi) => !replacements.has(phi));
-    block.entryStack = block.entryStack.map(map);
-    if (block.exitStack) block.exitStack = block.exitStack.map(map);
+  for (let i = 0; i < fn.blocks.length; i++) {
+    const block = fn.blocks[i];
+    if (block.phis.length) block.phis = block.phis.filter((phi) => !replacements.has(phi));
+    if (block.entryStack.length) {
+      for (let j = 0; j < block.entryStack.length; j++) block.entryStack[j] = map(block.entryStack[j]);
+    }
+    if (block.exitStack && block.exitStack.length) {
+      for (let j = 0; j < block.exitStack.length; j++) block.exitStack[j] = map(block.exitStack[j]);
+    }
     if (block.slotDefsOut) {
       for (const [slot, value] of block.slotDefsOut) block.slotDefsOut.set(slot, map(value));
     }
     if (block.slotDefsIn) {
       for (const [slot, value] of block.slotDefsIn) block.slotDefsIn.set(slot, map(value));
     }
-    if (block.term && block.term.args) block.term.args = block.term.args.map(map);
+    if (block.term && block.term.args && block.term.args.length) {
+      const ta = block.term.args;
+      for (let j = 0; j < ta.length; j++) ta[j] = map(ta[j]);
+    }
     if (block.term && block.term.slotState) {
       for (const [slot, v] of block.term.slotState) block.term.slotState.set(slot, map(v));
     }
-    block.body = block.body.filter((node) => !replacements.has(node));
+    if (block.body.length) block.body = block.body.filter((node) => !replacements.has(node));
   }
   // Frame states recorded before covered instructions name the surviving
   // value too, or a handler would read a removed phi.
-  for (const defs of fn.slotDefsBefore?.values() || []) {
-    for (const [slot, value] of defs) defs.set(slot, map(value));
+  if (fn.slotDefsBefore) {
+    for (const defs of fn.slotDefsBefore.values()) {
+      for (const [slot, value] of defs) defs.set(slot, map(value));
+    }
   }
   fn.values = fn.values.filter((value) => !replacements.has(value));
-  fn.params = fn.params.map(map);
+  for (let i = 0; i < fn.params.length; i++) fn.params[i] = map(fn.params[i]);
 }
 
 function recordUses(fn) {
@@ -626,7 +766,7 @@ function recordUses(fn) {
 
 // ---- phase A: entry-stack kind shapes -------------------------------------
 
-function computeEntryShapes(cfg, items, rpo, preds, handlerBlocks) {
+function computeEntryShapes(cfg, normInsts, rpo, preds, handlerBlocks) {
   const shapes = new Map();
   const exitShapes = new Map();
   shapes.set(cfg.entry, []);
@@ -641,7 +781,7 @@ function computeEntryShapes(cfg, items, rpo, preds, handlerBlocks) {
       if (shape === undefined) reject('predecessor shape missing');
       shapes.set(blockId, shape);
     }
-    const exit = simulateShape(shape, cfg.blocks[blockId].insns, items);
+    const exit = simulateShape(shape, cfg.blocks[blockId].insns, normInsts);
     exitShapes.set(blockId, exit);
     for (const succ of cfg.succ[blockId]) {
       const existing = shapes.get(succ);
@@ -655,18 +795,17 @@ function computeEntryShapes(cfg, items, rpo, preds, handlerBlocks) {
   return shapes;
 }
 
-function simulateShape(entryShape, insns, items) {
+function simulateShape(entryShape, insns, normInsts) {
   const stack = entryShape.slice();
-  for (const itemIdx of insns) {
-    const item = items[itemIdx];
-    const instruction = unwrapWide(normalizeInstruction(item.instruction));
+  for (let ii = 0; ii < insns.length; ii++) {
+    const instruction = normInsts[insns[ii]];
     const op = instruction && instruction.op;
     if (!op) continue;
 
-    const local = localOperation(instruction, instruction);
-    if (local && local.isLoad) { stack.push(LETTER_KIND[local.base[0]]); continue; }
+    const local = localOperation(instruction);
+    if (local && local.isLoad) { stack.push(local.kind); continue; }
     if (local && !local.isLoad) {
-      shapePop(stack, kindWidth(LETTER_KIND[local.base[0]]), op);
+      shapePop(stack, kindWidth(local.kind), op);
       continue;
     }
     if (op === 'iinc') continue;
@@ -675,7 +814,7 @@ function simulateShape(entryShape, insns, items) {
     if (!effect) reject(`unsupported opcode ${op}`);
     if (effect.special) { applySpecialShape(stack, effect.special, op); continue; }
     shapePop(stack, effect.popSlots || 0, op);
-    for (const kind of effect.pushKinds) stack.push(kind);
+    for (let k = 0; k < effect.pushKinds.length; k++) stack.push(effect.pushKinds[k]);
   }
   return stack;
 }
@@ -702,7 +841,7 @@ function applySpecialShape(stack, special, op) {
 
 // ---- helpers ---------------------------------------------------------------
 
-function layoutParams(method, items) {
+function layoutParams(method, normInsts) {
   const descriptor = method && method.descriptor;
   const isStatic = Boolean(method && (method.flags || []).includes('static'));
   const kinds = descriptor ? paramKindsFromMethodDescriptor(descriptor) : [];
@@ -722,16 +861,16 @@ function layoutParams(method, items) {
   }
 
   let maxSlot = slot;
-  for (const item of items) {
-    const instruction = item && unwrapWide(normalizeInstruction(item.instruction));
+  for (let i = 0; i < normInsts.length; i++) {
+    const instruction = normInsts[i];
     if (!instruction) continue;
-    const local = localOperation(instruction, instruction);
+    const local = localOperation(instruction);
     if (local) {
-      const width = kindWidth(LETTER_KIND[local.base[0]]) || 1;
-      maxSlot = Math.max(maxSlot, local.index + width);
+      const end = local.index + (kindWidth(local.kind) || 1);
+      if (end > maxSlot) maxSlot = end;
     } else if (instruction.op === 'iinc') {
-      const { slot } = iincOperands(instruction);
-      if (Number.isInteger(slot)) maxSlot = Math.max(maxSlot, slot + 1);
+      const { slot: s } = iincOperands(instruction);
+      if (Number.isInteger(s) && s + 1 > maxSlot) maxSlot = s + 1;
     }
   }
   return { paramValues, paramSlots, localsSize: maxSlot };
@@ -824,17 +963,23 @@ function reversePostorder(cfg, roots, reachable) {
 }
 
 function trim(label) {
-  return typeof label === 'string' ? label.replace(/:$/, '') : null;
+  if (typeof label !== 'string') return null;
+  const len = label.length;
+  return len > 0 && label.charCodeAt(len - 1) === 58 ? label.slice(0, len - 1) : label;
 }
 
 // Handler ranges in item indices, for consumers that must know which
 // instructions an exception entry protects before building the SSA.
 function resolveHandlerRanges(codeItems, exceptionTable) {
   const labelToItem = new Map(), pcToItem = new Map();
-  (codeItems || []).forEach((item, index) => {
-    if (item && item.labelDef) labelToItem.set(trim(item.labelDef), index);
-    if (item && typeof item.pc === 'number') pcToItem.set(item.pc, index);
-  });
+  if (codeItems) {
+    for (let index = 0; index < codeItems.length; index++) {
+      const item = codeItems[index];
+      if (!item) continue;
+      if (item.labelDef) labelToItem.set(trim(item.labelDef), index);
+      if (typeof item.pc === 'number') pcToItem.set(item.pc, index);
+    }
+  }
   return resolveHandlers(exceptionTable, labelToItem, pcToItem);
 }
 

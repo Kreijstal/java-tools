@@ -13,10 +13,14 @@ const VT = {
 };
 const HT = { any: 0x6e, eq: 0x6d, i31: 0x6c, struct: 0x6b, array: 0x6a, extern: 0x6f, func: 0x70, none: 0x71 };
 
+const textEncoder = new TextEncoder();
+
 function uleb(value) {
-  const out = [];
   let v = value >>> 0;
   if (value > 0xffffffff || value < 0) throw new Error(`uleb out of range: ${value}`);
+  if (v < 0x80) return [v];
+  if (v < 0x4000) return [(v & 0x7f) | 0x80, v >>> 7];
+  const out = [];
   do {
     let byte = v & 0x7f;
     v >>>= 7;
@@ -27,8 +31,8 @@ function uleb(value) {
 }
 
 function sleb(value) {
-  const out = [];
   if (typeof value === 'bigint') {
+    const out = [];
     let v = value;
     for (;;) {
       const byte = Number(v & 0x7fn);
@@ -42,6 +46,8 @@ function sleb(value) {
   }
   let v = value | 0;
   if (v !== value) throw new Error(`sleb32 out of range: ${value}`);
+  if (v >= -64 && v <= 63) return [v & 0x7f];
+  const out = [];
   for (;;) {
     const byte = v & 0x7f;
     v >>= 7;
@@ -56,21 +62,168 @@ function sleb(value) {
 const f32Buffer = new DataView(new ArrayBuffer(8));
 function f32bytes(value) {
   f32Buffer.setFloat32(0, value, true);
-  return [0, 1, 2, 3].map((i) => f32Buffer.getUint8(i));
+  return [f32Buffer.getUint8(0), f32Buffer.getUint8(1), f32Buffer.getUint8(2), f32Buffer.getUint8(3)];
 }
 function f64bytes(value) {
   f32Buffer.setFloat64(0, value, true);
-  return [0, 1, 2, 3, 4, 5, 6, 7].map((i) => f32Buffer.getUint8(i));
-}
-function name(text) {
-  const bytes = [...Buffer.from(String(text), 'utf8')];
-  return [...uleb(bytes.length), ...bytes];
+  return [
+    f32Buffer.getUint8(0), f32Buffer.getUint8(1), f32Buffer.getUint8(2), f32Buffer.getUint8(3),
+    f32Buffer.getUint8(4), f32Buffer.getUint8(5), f32Buffer.getUint8(6), f32Buffer.getUint8(7),
+  ];
 }
 function vec(items) {
   return [...uleb(items.length), ...items.flat()];
 }
-function section(id, bytes) {
-  return bytes.length ? [id, ...uleb(bytes.length), ...bytes] : [];
+
+class ByteWriter {
+  constructor(initialCapacity = 4096) {
+    this.buf = new Uint8Array(initialCapacity);
+    this.len = 0;
+  }
+
+  reset() {
+    this.len = 0;
+  }
+
+  ensure(extra) {
+    const needed = this.len + extra;
+    if (needed <= this.buf.length) return;
+    let cap = this.buf.length;
+    while (cap < needed) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.buf.subarray(0, this.len));
+    this.buf = next;
+  }
+
+  writeByte(b) {
+    if (this.len >= this.buf.length) this.ensure(1);
+    this.buf[this.len++] = b;
+  }
+
+  writeBytes(bytes) {
+    const n = bytes.length;
+    this.ensure(n);
+    this.buf.set(bytes, this.len);
+    this.len += n;
+  }
+
+  writeWriter(other) {
+    const n = other.len;
+    this.ensure(n);
+    this.buf.set(other.buf.subarray(0, n), this.len);
+    this.len += n;
+  }
+
+  writeUleb(value) {
+    let v = value >>> 0;
+    if (value > 0xffffffff || value < 0) throw new Error(`uleb out of range: ${value}`);
+    this.ensure(5);
+    const buf = this.buf;
+    let len = this.len;
+    do {
+      let byte = v & 0x7f;
+      v >>>= 7;
+      if (v !== 0) byte |= 0x80;
+      buf[len++] = byte;
+    } while (v !== 0);
+    this.len = len;
+  }
+
+  writeSleb(value) {
+    if (typeof value === 'bigint') {
+      this.ensure(10);
+      const buf = this.buf;
+      let len = this.len;
+      let v = value;
+      for (;;) {
+        const byte = Number(v & 0x7fn);
+        v >>= 7n;
+        if ((v === 0n && (byte & 0x40) === 0) || (v === -1n && (byte & 0x40) !== 0)) {
+          buf[len++] = byte;
+          this.len = len;
+          return;
+        }
+        buf[len++] = byte | 0x80;
+      }
+    }
+    let v = value | 0;
+    if (v !== value) throw new Error(`sleb32 out of range: ${value}`);
+    this.ensure(5);
+    const buf = this.buf;
+    let len = this.len;
+    for (;;) {
+      const byte = v & 0x7f;
+      v >>= 7;
+      if ((v === 0 && (byte & 0x40) === 0) || (v === -1 && (byte & 0x40) !== 0)) {
+        buf[len++] = byte;
+        this.len = len;
+        return;
+      }
+      buf[len++] = byte | 0x80;
+    }
+  }
+
+  writeName(text) {
+    const str = String(text);
+    const n = str.length;
+    // Fast path for ASCII identifiers (almost all Wasm names).
+    let ascii = true;
+    for (let i = 0; i < n; i++) {
+      if (str.charCodeAt(i) >= 0x80) { ascii = false; break; }
+    }
+    if (ascii) {
+      this.writeUleb(n);
+      this.ensure(n);
+      const buf = this.buf;
+      let len = this.len;
+      for (let i = 0; i < n; i++) buf[len++] = str.charCodeAt(i);
+      this.len = len;
+      return;
+    }
+    const encoded = textEncoder.encode(str);
+    this.writeUleb(encoded.length);
+    this.writeBytes(encoded);
+  }
+
+  writeSection(id, contentWriter) {
+    if (contentWriter.len === 0) return;
+    this.writeByte(id);
+    this.writeUleb(contentWriter.len);
+    this.writeWriter(contentWriter);
+  }
+
+  toUint8Array() {
+    return this.buf.slice(0, this.len);
+  }
+}
+
+function sameLocalType(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  const n = a.length;
+  if (n !== b.length) return false;
+  for (let i = 0; i < n; i++) {
+    const x = a[i], y = b[i];
+    if (x === y) continue;
+    if (!x || !y || typeof x !== 'object' || typeof y !== 'object') return false;
+    if (x.stype !== y.stype || x.type !== y.type) return false;
+  }
+  return true;
+}
+
+function typeListSignature(list) {
+  let out = '';
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (i) out += ',';
+    if (typeof item === 'number') out += item;
+    else if (item.length === 1) out += item[0];
+    else {
+      const h = item[1];
+      out += typeof h === 'object' ? `${item[0]}:${h.stype ?? h.type}` : `${item[0]}:${h}`;
+    }
+  }
+  return out;
 }
 
 // Value-type encodings for typed references: (ref null $t) / (ref $t).
@@ -147,6 +300,7 @@ class ModuleBuilder {
     this.importGlobalCount = 0;
     this.functions = [];     // {key, type, locals:[valtype bytes], code:[...]}
     this.functionByKey = new Map();
+    this.definedByKey = new Map();
     this.globals = [];       // {key, type, mutable, init:[bytes]}
     this.exports = [];
     this.declaredFuncs = new Set();
@@ -164,12 +318,11 @@ class ModuleBuilder {
   }
 
   funcType(params, results) {
-    const bytes = funcType(params, results);
-    const signature = JSON.stringify(bytes);
+    const signature = `${typeListSignature(params)}=>${typeListSignature(results)}`;
     let index = this.typeKeys.get(signature);
     if (index === undefined) {
       index = this.nextTypeIndex++;
-      this.types.push(bytes);
+      this.types.push(funcType(params, results));
       this.typeKeys.set(signature, index);
     }
     return index;
@@ -200,7 +353,7 @@ class ModuleBuilder {
   importTag(module, field, params, key) {
     const type = this.funcType(params, []);
     this.imports.push({ module, name: field, kind: 4, desc: [0, ...uleb(type)], key, tag: true });
-    (this.tagKeys ||= new Map()).set(key, (this.tagCount = (this.tagCount || 0)) );
+    (this.tagKeys ||= new Map()).set(key, (this.tagCount = (this.tagCount || 0)));
     this.tagCount += 1;
     return key;
   }
@@ -209,15 +362,16 @@ class ModuleBuilder {
 
   // Reserve a defined function; its body can be supplied later.
   declareFunction(key, params, results) {
-    if (this.functionByKey.has(key)) throw new Error(`duplicate function ${key}`);
+    if (this.functionByKey.has(key) || this.definedByKey.has(key)) throw new Error(`duplicate function ${key}`);
     const type = this.funcType(params, results);
     const entry = { key, type, params, results, locals: [], code: null };
     this.functions.push(entry);
+    this.definedByKey.set(key, entry);
     return entry;
   }
 
   defineFunction(key, locals, code) {
-    const entry = this.functions.find((f) => f.key === key);
+    const entry = this.definedByKey.get(key);
     if (!entry) throw new Error(`undeclared function ${key}`);
     entry.locals = locals;
     entry.code = code;
@@ -233,113 +387,235 @@ class ModuleBuilder {
 
   build() {
     const funcIndex = new Map(this.functionByKey);
-    this.functions.forEach((f, i) => funcIndex.set(f.key, this.importFuncCount + i));
+    const functions = this.functions;
+    for (let i = 0; i < functions.length; i++) funcIndex.set(functions[i].key, this.importFuncCount + i);
     const globalIndex = new Map(this.globalKeys || []);
-    this.globals.forEach((g, i) => globalIndex.set(g.key, this.importGlobalCount + i));
+    const globals = this.globals;
+    for (let i = 0; i < globals.length; i++) globalIndex.set(globals[i].key, this.importGlobalCount + i);
     const recTypeIndex = new Map();
     let at = 0;
     for (const group of this.recGroups) {
-      group.entries.forEach((_, i) => recTypeIndex.set(`${group.key}:${i}`, at + i));
+      for (let i = 0; i < group.entries.length; i++) recTypeIndex.set(`${group.key}:${i}`, at + i);
       at += group.entries.length;
     }
-    const resolve = (code, where) => {
-      const out = [];
-      for (const item of code) {
+    const tagKeys = this.tagKeys;
+
+    const resolveInto = (writer, code, where) => {
+      const n = code.length;
+      // Reserve worst-case headroom for pure bytes; markers re-ensure if needed.
+      writer.ensure(n + 16);
+      let buf = writer.buf;
+      let len = writer.len;
+      for (let i = 0; i < n; i++) {
+        const item = code[i];
         if (typeof item === 'number') {
-          if (!(item >= 0 && item <= 255 && Number.isInteger(item))) throw new Error(`code byte ${item} out of range in ${where}`);
-          out.push(item);
+          if (item < 0 || item > 255 || (item | 0) !== item) throw new Error(`code byte ${item} out of range in ${where}`);
+          if (len >= buf.length) { writer.len = len; writer.ensure(n - i + 16); buf = writer.buf; }
+          buf[len++] = item;
           continue;
         }
         if (item === undefined || item === null) throw new Error(`undefined code byte in ${where}`);
+        writer.len = len;
         if (item.fn !== undefined) {
           const index = funcIndex.get(item.fn);
           if (index === undefined) throw new Error(`unresolved function ${item.fn} in ${where}`);
-          out.push(...uleb(index));
+          writer.writeUleb(index);
         } else if (item.global !== undefined) {
           const index = globalIndex.get(item.global);
           if (index === undefined) throw new Error(`unresolved global ${item.global} in ${where}`);
-          out.push(...uleb(index));
+          writer.writeUleb(index);
         } else if (item.type !== undefined) {
           const index = typeof item.type === 'number' ? item.type : recTypeIndex.get(item.type);
           if (index === undefined) throw new Error(`unresolved type ${item.type} in ${where}`);
-          out.push(...uleb(index));
+          writer.writeUleb(index);
         } else if (item.stype !== undefined) {
           const index = typeof item.stype === 'number' ? item.stype : recTypeIndex.get(item.stype);
           if (index === undefined) throw new Error(`unresolved type ${item.stype} in ${where}`);
-          out.push(...sleb(index));
+          writer.writeSleb(index);
         } else if (item.tag !== undefined) {
-          const index = this.tagKeys?.get(item.tag);
+          const index = tagKeys?.get(item.tag);
           if (index === undefined) throw new Error(`unresolved tag ${item.tag} in ${where}`);
-          out.push(...uleb(index));
+          writer.writeUleb(index);
         } else {
           throw new Error(`unknown code marker ${JSON.stringify(item)} in ${where}`);
         }
+        buf = writer.buf;
+        len = writer.len;
       }
-      return out;
+      writer.len = len;
     };
 
-    const typeEntries = [];
-    for (const group of this.recGroups) {
-      const entries = group.entries.map((e) => resolve(e, `rec ${group.key}`));
-      typeEntries.push([0x4e, ...uleb(entries.length), ...entries.flat()]);
-    }
-    for (const t of this.types) typeEntries.push(resolve(t, 'type'));
+    // Estimate total size to minimize main buffer reallocations.
+    let estCodeBytes = 0;
+    for (let i = 0; i < functions.length; i++) estCodeBytes += functions[i].code ? functions[i].code.length : 0;
+    const out = new ByteWriter(Math.max(4096, Math.min(64 << 20, estCodeBytes + (estCodeBytes >>> 2) + 65536)));
+    const sec = new ByteWriter(Math.max(4096, Math.min(32 << 20, estCodeBytes + 16384)));
+    const body = new ByteWriter(16384);
 
-    const importEntries = this.imports.map((imp) => [...name(imp.module), ...name(imp.name), imp.kind,
-      ...resolve(imp.desc, `import ${imp.key}`)]);
-    const functionEntries = this.functions.map((f) => uleb(f.type));
-    const globalEntries = this.globals.map((g) => [...resolve(g.valtype, `global ${g.key}`), g.mutable ? 1 : 0,
-      ...resolve(g.init, `global ${g.key}`), OP.end]);
-    const exportEntries = this.exports.map((e) => {
-      const index = e.global ? globalIndex.get(e.key) : funcIndex.get(e.key);
-      if (index === undefined) throw new Error(`unresolved export ${e.key}`);
-      return [...name(e.name), e.kind, ...uleb(index)];
-    });
-    const declared = [...this.declaredFuncs].map((key) => {
-      const index = funcIndex.get(key);
-      if (index === undefined) throw new Error(`unresolved ref.func ${key}`);
-      return uleb(index);
-    });
-    // Declarative element segment (flags 3): makes ref.func legal for these.
-    const elementEntries = declared.length ? [[3, 0, ...vec(declared)]] : [];
-    const codeEntries = this.functions.map((f) => {
-      if (!f.code) throw new Error(`function ${f.key} has no body`);
-      // Run-length encode identical consecutive local types.
-      const groups = [];
-      for (const local of f.locals) {
-        const encoded = JSON.stringify(local);
-        const last = groups[groups.length - 1];
-        if (last && last.encoded === encoded) last.count += 1;
-        else groups.push({ encoded, local, count: 1 });
+    // Wasm magic + version.
+    out.writeBytes([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+
+    // Section 1: Type section.
+    const totalTypeEntries = this.recGroups.length + this.types.length;
+    if (totalTypeEntries) {
+      sec.reset();
+      sec.writeUleb(totalTypeEntries);
+      for (const group of this.recGroups) {
+        sec.writeByte(0x4e);
+        sec.writeUleb(group.entries.length);
+        for (let i = 0; i < group.entries.length; i++) {
+          resolveInto(sec, group.entries[i], `rec ${group.key}`);
+        }
       }
-      const localBytes = [...uleb(groups.length),
-        ...groups.flatMap((g) => [...uleb(g.count), ...resolve(Array.isArray(g.local) ? g.local : [g.local], f.key)])];
-      const body = [...localBytes, ...resolve(f.code, f.key), OP.end];
-      return [...uleb(body.length), ...body];
-    });
+      for (let i = 0; i < this.types.length; i++) resolveInto(sec, this.types[i], 'type');
+      out.writeSection(1, sec);
+    }
 
-    const bytes = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-      ...section(1, vec(typeEntries)),
-      ...section(2, vec(importEntries)),
-      ...section(3, vec(functionEntries)),
-      ...section(6, vec(globalEntries)),
-      ...section(7, vec(exportEntries)),
-      ...section(9, vec(elementEntries)),
-      ...section(10, vec(codeEntries)),
-      ...this.nameSection(funcIndex),
-    ];
-    return Uint8Array.from(bytes);
+    // Section 2: Import section.
+    if (this.imports.length) {
+      sec.reset();
+      sec.writeUleb(this.imports.length);
+      for (let i = 0; i < this.imports.length; i++) {
+        const imp = this.imports[i];
+        sec.writeName(imp.module);
+        sec.writeName(imp.name);
+        sec.writeByte(imp.kind);
+        resolveInto(sec, imp.desc, `import ${imp.key}`);
+      }
+      out.writeSection(2, sec);
+    }
+
+    // Section 3: Function section.
+    if (functions.length) {
+      sec.reset();
+      sec.writeUleb(functions.length);
+      for (let i = 0; i < functions.length; i++) sec.writeUleb(functions[i].type);
+      out.writeSection(3, sec);
+    }
+
+    // Section 6: Global section.
+    if (globals.length) {
+      sec.reset();
+      sec.writeUleb(globals.length);
+      for (let i = 0; i < globals.length; i++) {
+        const g = globals[i];
+        resolveInto(sec, g.valtype, `global ${g.key}`);
+        sec.writeByte(g.mutable ? 1 : 0);
+        resolveInto(sec, g.init, `global ${g.key}`);
+        sec.writeByte(OP.end);
+      }
+      out.writeSection(6, sec);
+    }
+
+    // Section 7: Export section.
+    if (this.exports.length) {
+      sec.reset();
+      sec.writeUleb(this.exports.length);
+      for (let i = 0; i < this.exports.length; i++) {
+        const e = this.exports[i];
+        const index = e.global ? globalIndex.get(e.key) : funcIndex.get(e.key);
+        if (index === undefined) throw new Error(`unresolved export ${e.key}`);
+        sec.writeName(e.name);
+        sec.writeByte(e.kind);
+        sec.writeUleb(index);
+      }
+      out.writeSection(7, sec);
+    }
+
+    // Section 9: Declarative element segment (flags 3) for ref.func.
+    if (this.declaredFuncs.size) {
+      sec.reset();
+      sec.writeUleb(1);
+      sec.writeByte(3);
+      sec.writeByte(0);
+      sec.writeUleb(this.declaredFuncs.size);
+      for (const key of this.declaredFuncs) {
+        const index = funcIndex.get(key);
+        if (index === undefined) throw new Error(`unresolved ref.func ${key}`);
+        sec.writeUleb(index);
+      }
+      out.writeSection(9, sec);
+    }
+
+    // Section 10: Code section.
+    if (functions.length) {
+      sec.reset();
+      sec.writeUleb(functions.length);
+      const groupTypes = [];
+      const groupCounts = [];
+      for (let fi = 0; fi < functions.length; fi++) {
+        const f = functions[fi];
+        if (!f.code) throw new Error(`function ${f.key} has no body`);
+        body.reset();
+        groupTypes.length = 0;
+        groupCounts.length = 0;
+        const locals = f.locals;
+        for (let i = 0; i < locals.length; i++) {
+          const local = locals[i];
+          const lastIdx = groupTypes.length - 1;
+          if (lastIdx >= 0 && sameLocalType(groupTypes[lastIdx], local)) {
+            groupCounts[lastIdx] += 1;
+          } else {
+            groupTypes.push(local);
+            groupCounts.push(1);
+          }
+        }
+        body.writeUleb(groupTypes.length);
+        for (let i = 0; i < groupTypes.length; i++) {
+          body.writeUleb(groupCounts[i]);
+          const t = groupTypes[i];
+          if (Array.isArray(t)) resolveInto(body, t, f.key);
+          else body.writeByte(t);
+        }
+        resolveInto(body, f.code, f.key);
+        body.writeByte(OP.end);
+        sec.writeUleb(body.len);
+        sec.writeWriter(body);
+      }
+      out.writeSection(10, sec);
+    }
+
+    // Custom section: name section.
+    this.writeNameSection(out, sec, body, funcIndex);
+    return out.toUint8Array();
   }
 }
 
-ModuleBuilder.prototype.nameSection = function nameSection(funcIndex) {
+ModuleBuilder.prototype.writeNameSection = function writeNameSection(out, sec, sub, funcIndex) {
   // Function names make Wasm stack traces and CPU profiles name the Java
   // method instead of wasm-function[n].
-  const entries = [...funcIndex].sort((a, b) => a[1] - b[1])
-    .map(([key, index]) => [...uleb(index), ...name(String(key).replace(/^m:/, '').slice(0, 200))]);
-  const functions = [1, ...uleb(vec(entries).length), ...vec(entries)];
-  const payload = [...name('name'), ...functions];
-  return [0, ...uleb(payload.length), ...payload];
+  // funcIndex already has imports (0..importFuncCount-1) followed by defined
+  // functions in ascending index order; verify order before sorting.
+  const entries = new Array(funcIndex.size);
+  let idx = 0, sorted = true, prev = -1;
+  for (const pair of funcIndex) {
+    entries[idx++] = pair;
+    if (pair[1] < prev) sorted = false;
+    prev = pair[1];
+  }
+  if (!sorted) entries.sort((a, b) => a[1] - b[1]);
+
+  sub.reset();
+  sub.writeUleb(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const [key, index] = entries[i];
+    sub.writeUleb(index);
+    const str = String(key);
+    const trimmed = str.startsWith('m:') ? str.slice(2, 202) : str.slice(0, 200);
+    sub.writeName(trimmed);
+  }
+  sec.reset();
+  sec.writeName('name');
+  sec.writeByte(1);
+  sec.writeUleb(sub.len);
+  sec.writeWriter(sub);
+  out.writeSection(0, sec);
+};
+
+ModuleBuilder.prototype.nameSection = function nameSection(funcIndex) {
+  const out = new ByteWriter(1024), sec = new ByteWriter(1024), sub = new ByteWriter(1024);
+  this.writeNameSection(out, sec, sub, funcIndex);
+  return [...out.toUint8Array()];
 };
 
 module.exports = {

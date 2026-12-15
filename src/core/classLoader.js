@@ -2,6 +2,7 @@ const { getAST } = require('jvm_parser');
 const { convertJson } = require('../parsing/convert_tree');
 const NodeFileProvider = require('../io/NodeFileProvider');
 const { ClassDataStrings } = require('./ClassDataStrings');
+const { portableDigest } = require('../jit/closed/cacheDigest');
 
 const classDataStrings = new ClassDataStrings();
 
@@ -12,7 +13,9 @@ function parseClassData(bytes) {
   const annotations = parseAnnotationsFromAst(parsed);
   const ast = convertJson(parsed.ast, parsed.constantPool);
   enhanceAstWithAnnotations(ast, annotations);
-  return classDataStrings.share({ ast, constantPool: parsed.constantPool });
+  const shared = classDataStrings.shareTree({ ast, constantPool: parsed.constantPool });
+  shared.classBytesHash = portableDigest(bytes);
+  return shared;
 }
 
 // Global FileProvider instance - can be overridden for different environments

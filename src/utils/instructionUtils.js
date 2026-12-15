@@ -189,132 +189,123 @@ function getConstWidth(op) {
   return 1;
 }
 
+const STATIC_STACK_EFFECTS = Object.create(null);
+const METHOD_DESC_CACHE = new Map();
+const FIELD_DESC_CACHE = new Map();
+const LOCAL_SHORT_OPS = Object.create(null);
+
+{
+  for (const op of TERMINATOR_OPS) {
+    const popSlots = op === 'return' ? 0 : (op === 'lreturn' || op === 'dreturn') ? 2 : 1;
+    STATIC_STACK_EFFECTS[op] = Object.freeze({ popSlots, pushSlots: 0, terminator: true, essential: true });
+  }
+  STATIC_STACK_EFFECTS.pop = Object.freeze({ popSlots: 1, pushSlots: 0 });
+  STATIC_STACK_EFFECTS.pop2 = Object.freeze({ popSlots: 2, pushSlots: 0 });
+  STATIC_STACK_EFFECTS.dup = Object.freeze({ popSlots: 1, pushSlots: 2, special: 'dup' });
+  STATIC_STACK_EFFECTS.dup_x1 = Object.freeze({ popSlots: 2, pushSlots: 3, special: 'dup_x1' });
+  STATIC_STACK_EFFECTS.dup_x2 = Object.freeze({ popSlots: 3, pushSlots: 4, special: 'dup_x2' });
+  STATIC_STACK_EFFECTS.dup2 = Object.freeze({ popSlots: 2, pushSlots: 4, special: 'dup2' });
+  STATIC_STACK_EFFECTS.dup2_x1 = Object.freeze({ popSlots: 3, pushSlots: 5, special: 'dup2_x1' });
+  STATIC_STACK_EFFECTS.dup2_x2 = Object.freeze({ popSlots: 4, pushSlots: 6, special: 'dup2_x2' });
+  STATIC_STACK_EFFECTS.swap = Object.freeze({ popSlots: 2, pushSlots: 2, special: 'swap' });
+  for (const [op, effect] of ARRAY_LOAD_OPS) STATIC_STACK_EFFECTS[op] = Object.freeze({ ...effect });
+  for (const [op, effect] of ARRAY_STORE_OPS) STATIC_STACK_EFFECTS[op] = Object.freeze({ ...effect, essential: true });
+  for (const op of CONST_SPECIAL) STATIC_STACK_EFFECTS[op] = Object.freeze({ popSlots: 0, pushSlots: getConstWidth(op) });
+  for (const prefix of LOAD_PREFIXES) {
+    const width = getTypeWidth(prefix[0]);
+    const eff = Object.freeze({ popSlots: 0, pushSlots: width });
+    STATIC_STACK_EFFECTS[prefix] = eff;
+    for (let i = 0; i <= 3; i++) {
+      STATIC_STACK_EFFECTS[`${prefix}_${i}`] = eff;
+      LOCAL_SHORT_OPS[`${prefix}_${i}`] = Object.freeze({ base: prefix, index: i });
+    }
+  }
+  for (const prefix of STORE_PREFIXES) {
+    const width = getTypeWidth(prefix[0]);
+    const eff = Object.freeze({ popSlots: width, pushSlots: 0, essential: true });
+    STATIC_STACK_EFFECTS[prefix] = eff;
+    for (let i = 0; i <= 3; i++) {
+      STATIC_STACK_EFFECTS[`${prefix}_${i}`] = eff;
+      LOCAL_SHORT_OPS[`${prefix}_${i}`] = Object.freeze({ base: prefix, index: i });
+    }
+  }
+  for (const prefix of CONST_PREFIXES) {
+    const eff = Object.freeze({ popSlots: 0, pushSlots: getConstWidth(prefix) });
+    STATIC_STACK_EFFECTS[prefix] = eff;
+    const suffixes = prefix === 'iconst' ? ['m1', '0', '1', '2', '3', '4', '5']
+      : prefix === 'fconst' ? ['0', '1', '2'] : ['0', '1'];
+    for (const s of suffixes) STATIC_STACK_EFFECTS[`${prefix}_${s}`] = eff;
+  }
+  STATIC_STACK_EFFECTS.iinc = Object.freeze({ popSlots: 0, pushSlots: 0, essential: true });
+  for (const op of BRANCH_OPS) {
+    const popSlots = op.includes('cmp') || op.includes('acmp') ? 2 : 1;
+    STATIC_STACK_EFFECTS[op] = Object.freeze({ popSlots, pushSlots: 0, essential: true });
+  }
+  for (const op of CONTROL_FLOW_OPS) {
+    const popSlots = op === 'tableswitch' || op === 'lookupswitch' ? 1 : 0;
+    STATIC_STACK_EFFECTS[op] = Object.freeze({ popSlots, pushSlots: 0, essential: true });
+  }
+  STATIC_STACK_EFFECTS.goto_w = Object.freeze({ popSlots: 0, pushSlots: 0, essential: true });
+  STATIC_STACK_EFFECTS.jsr_w = Object.freeze({ popSlots: 0, pushSlots: 0, essential: true });
+  STATIC_STACK_EFFECTS.monitorenter = Object.freeze({ popSlots: 1, pushSlots: 0, essential: true });
+  STATIC_STACK_EFFECTS.monitorexit = Object.freeze({ popSlots: 1, pushSlots: 0, essential: true });
+  STATIC_STACK_EFFECTS.checkcast = Object.freeze({ popSlots: 1, pushSlots: 1 });
+  STATIC_STACK_EFFECTS.instanceof = Object.freeze({ popSlots: 1, pushSlots: 1 });
+  STATIC_STACK_EFFECTS.arraylength = Object.freeze({ popSlots: 1, pushSlots: 1 });
+  STATIC_STACK_EFFECTS.new = Object.freeze({ popSlots: 0, pushSlots: 1, essential: true });
+  STATIC_STACK_EFFECTS.newarray = Object.freeze({ popSlots: 1, pushSlots: 1, essential: true });
+  STATIC_STACK_EFFECTS.anewarray = Object.freeze({ popSlots: 1, pushSlots: 1, essential: true });
+  for (const op of ['ineg', 'lneg', 'fneg', 'dneg']) {
+    const w = getTypeWidth(op[0]);
+    STATIC_STACK_EFFECTS[op] = Object.freeze({ popSlots: w, pushSlots: w });
+  }
+  STATIC_STACK_EFFECTS.lcmp = Object.freeze({ popSlots: 4, pushSlots: 1 });
+  STATIC_STACK_EFFECTS.fcmpl = Object.freeze({ popSlots: 2, pushSlots: 1 });
+  STATIC_STACK_EFFECTS.fcmpg = Object.freeze({ popSlots: 2, pushSlots: 1 });
+  STATIC_STACK_EFFECTS.dcmpl = Object.freeze({ popSlots: 4, pushSlots: 1 });
+  STATIC_STACK_EFFECTS.dcmpg = Object.freeze({ popSlots: 4, pushSlots: 1 });
+  for (const prefix of NUMERIC_PREFIXES) {
+    const width = getTypeWidth(prefix);
+    for (const suffix of BINARY_SUFFIXES) {
+      const rightWidth = suffix === 'shl' || suffix === 'shr' || suffix === 'ushr' ? 1 : width;
+      STATIC_STACK_EFFECTS[`${prefix}${suffix}`] = Object.freeze({ popSlots: width + rightWidth, pushSlots: width });
+    }
+  }
+  for (const from of ['i', 'l', 'f', 'd']) {
+    const fw = getTypeWidth(from);
+    for (const to of ['i', 'l', 'f', 'd', 'b', 'c', 's']) {
+      if (from !== to) STATIC_STACK_EFFECTS[`${from}2${to}`] = Object.freeze({ popSlots: fw, pushSlots: getTypeWidth(to) });
+    }
+  }
+  STATIC_STACK_EFFECTS.nop = Object.freeze({ popSlots: 0, pushSlots: 0 });
+}
+
+function getMethodDescriptorLayout(descriptor) {
+  let layout = METHOD_DESC_CACHE.get(descriptor);
+  if (layout !== undefined) return layout;
+  const parsed = parseMethodDescriptor(descriptor);
+  layout = parsed ? { popSlots: sum(parsed.argWidths), returnWidth: parsed.returnWidth } : null;
+  if (METHOD_DESC_CACHE.size < 16384) METHOD_DESC_CACHE.set(descriptor, layout);
+  return layout;
+}
+
+function getFieldDescriptorWidth(descriptor) {
+  let width = FIELD_DESC_CACHE.get(descriptor);
+  if (width !== undefined) return width;
+  const parsed = parseFieldDescriptor(descriptor);
+  width = parsed ? parsed.width : null;
+  if (FIELD_DESC_CACHE.size < 8192) FIELD_DESC_CACHE.set(descriptor, width);
+  return width;
+}
+
 function getStackEffect(op, instruction = null) {
   if (!op) {
     return null;
   }
 
-  if (TERMINATOR_OPS.has(op)) {
-    const popSlots =
-      op === 'return'
-        ? 0
-        : op === 'lreturn' || op === 'dreturn'
-          ? 2
-          : 1;
-    return { popSlots, pushSlots: 0, terminator: true, essential: true };
-  }
-
-  if (op === 'pop') {
-    return { popSlots: 1, pushSlots: 0 };
-  }
-  if (op === 'pop2') {
-    return { popSlots: 2, pushSlots: 0 };
-  }
-
-  if (op === 'dup') {
-    return { popSlots: 1, pushSlots: 2, special: 'dup' };
-  }
-
-  if (op === 'dup_x1') {
-    return { popSlots: 2, pushSlots: 3, special: 'dup_x1' };
-  }
-
-  if (op === 'dup_x2') {
-    return { popSlots: 3, pushSlots: 4, special: 'dup_x2' };
-  }
-
-  if (op === 'dup2') {
-    return { popSlots: 2, pushSlots: 4, special: 'dup2' };
-  }
-
-  if (op === 'dup2_x1') {
-    return { popSlots: 3, pushSlots: 5, special: 'dup2_x1' };
-  }
-
-  if (op === 'dup2_x2') {
-    return { popSlots: 4, pushSlots: 6, special: 'dup2_x2' };
-  }
-
-  if (op === 'swap') {
-    return { popSlots: 2, pushSlots: 2, special: 'swap' };
-  }
-
-  if (ARRAY_LOAD_OPS.has(op)) {
-    return ARRAY_LOAD_OPS.get(op);
-  }
-
-  if (ARRAY_STORE_OPS.has(op)) {
-    const effect = ARRAY_STORE_OPS.get(op);
-    return { ...effect, essential: true };
-  }
-
-  if (CONST_SPECIAL.has(op)) {
-    return { popSlots: 0, pushSlots: getConstWidth(op) };
-  }
-
-  for (const prefix of LOAD_PREFIXES) {
-    if (op === prefix || op.startsWith(`${prefix}_`)) {
-      const width = getTypeWidth(prefix[0]);
-      return { popSlots: 0, pushSlots: width };
-    }
-  }
-
-  for (const prefix of CONST_PREFIXES) {
-    if (op === prefix || op.startsWith(`${prefix}_`)) {
-      return { popSlots: 0, pushSlots: getConstWidth(op) };
-    }
-  }
-
-  for (const prefix of STORE_PREFIXES) {
-    if (op === prefix || op.startsWith(`${prefix}_`)) {
-      const width = getTypeWidth(prefix[0]);
-      return { popSlots: width, pushSlots: 0, essential: true };
-    }
-  }
-
-  if (op === 'iinc') {
-    return { popSlots: 0, pushSlots: 0, essential: true };
-  }
-
-  if (BRANCH_OPS.has(op)) {
-    const popSlots = op.includes('cmp') || op.includes('acmp') ? 2 : 1;
-    return { popSlots, pushSlots: 0, essential: true };
-  }
-
-  if (CONTROL_FLOW_OPS.has(op)) {
-    const popSlots = op === 'tableswitch' || op === 'lookupswitch' ? 1 : 0;
-    return { popSlots, pushSlots: 0, essential: true };
-  }
-
-  if (op === 'monitorenter' || op === 'monitorexit') {
-    return { popSlots: 1, pushSlots: 0, essential: true };
-  }
-
-  if (op === 'checkcast' || op === 'instanceof') {
-    return { popSlots: 1, pushSlots: 1 };
-  }
-
-  if (op === 'arraylength') {
-    return { popSlots: 1, pushSlots: 1 };
-  }
-
-  if (op === 'new') {
-    return { popSlots: 0, pushSlots: 1, essential: true };
-  }
-
-  if (op === 'newarray' || op === 'anewarray') {
-    return { popSlots: 1, pushSlots: 1, essential: true };
-  }
-
-  if (op === 'multianewarray') {
-    if (!instruction || !Array.isArray(instruction.arg)) {
-      return null;
-    }
-    const dimensions = Number.parseInt(instruction.arg[1], 10);
-    if (!Number.isInteger(dimensions) || dimensions < 0) {
-      return null;
-    }
-    return { popSlots: dimensions, pushSlots: 1, essential: true };
+  const fast = STATIC_STACK_EFFECTS[op];
+  if (fast !== undefined) {
+    return fast;
   }
 
   if (
@@ -323,41 +314,13 @@ function getStackEffect(op, instruction = null) {
     op === 'invokespecial' ||
     op === 'invokeinterface'
   ) {
-    if (!instruction || !Array.isArray(instruction.arg)) {
-      return null;
-    }
-    const [, , nameDesc] = instruction.arg;
-    if (!nameDesc || !Array.isArray(nameDesc) || !nameDesc[1]) {
-      return null;
-    }
-    const descriptor = nameDesc[1];
-    const layout = parseMethodDescriptor(descriptor);
-    if (!layout) {
-      return null;
-    }
+    if (!instruction || !Array.isArray(instruction.arg)) return null;
+    const nameDesc = instruction.arg[2];
+    if (!nameDesc || !Array.isArray(nameDesc) || !nameDesc[1]) return null;
+    const layout = getMethodDescriptorLayout(nameDesc[1]);
+    if (!layout) return null;
     const receiverSlots = op === 'invokestatic' ? 0 : 1;
-    const popSlots = sum(layout.argWidths) + receiverSlots;
-    return {
-      popSlots,
-      pushSlots: layout.returnWidth,
-      essential: true,
-    };
-  }
-
-  if (op === 'invokedynamic') {
-    if (!instruction || !instruction.arg || !instruction.arg.nameAndType) {
-      return null;
-    }
-    const { descriptor } = instruction.arg.nameAndType;
-    const layout = parseMethodDescriptor(descriptor);
-    if (!layout) {
-      return null;
-    }
-    return {
-      popSlots: sum(layout.argWidths),
-      pushSlots: layout.returnWidth,
-      essential: true,
-    };
+    return { popSlots: layout.popSlots + receiverSlots, pushSlots: layout.returnWidth, essential: true };
   }
 
   if (
@@ -366,72 +329,46 @@ function getStackEffect(op, instruction = null) {
     op === 'getfield' ||
     op === 'putfield'
   ) {
-    if (!instruction || !Array.isArray(instruction.arg)) {
-      return null;
-    }
-    const [, , nameDesc] = instruction.arg;
-    if (!nameDesc || !Array.isArray(nameDesc) || !nameDesc[1]) {
-      return null;
-    }
-    const descriptor = nameDesc[1];
-    const field = parseFieldDescriptor(descriptor);
-    if (!field) {
-      return null;
-    }
-
-    if (op === 'getstatic') {
-      return { popSlots: 0, pushSlots: field.width, essential: true };
-    }
-    if (op === 'putstatic') {
-      return { popSlots: field.width, pushSlots: 0, essential: true };
-    }
-    if (op === 'getfield') {
-      return { popSlots: 1, pushSlots: field.width, essential: true };
-    }
-    return { popSlots: 1 + field.width, pushSlots: 0, essential: true };
+    if (!instruction || !Array.isArray(instruction.arg)) return null;
+    const nameDesc = instruction.arg[2];
+    if (!nameDesc || !Array.isArray(nameDesc) || !nameDesc[1]) return null;
+    const width = getFieldDescriptorWidth(nameDesc[1]);
+    if (width === null) return null;
+    if (op === 'getstatic') return { popSlots: 0, pushSlots: width, essential: true };
+    if (op === 'putstatic') return { popSlots: width, pushSlots: 0, essential: true };
+    if (op === 'getfield') return { popSlots: 1, pushSlots: width, essential: true };
+    return { popSlots: 1 + width, pushSlots: 0, essential: true };
   }
 
-  const unaryNumeric = new Set(['ineg', 'lneg', 'fneg', 'dneg']);
-  if (unaryNumeric.has(op)) {
-    const type = op[0];
-    const width = getTypeWidth(type);
-    return { popSlots: width, pushSlots: width };
+  if (op === 'multianewarray') {
+    if (!instruction || !Array.isArray(instruction.arg)) return null;
+    const dimensions = Number.parseInt(instruction.arg[1], 10);
+    if (!Number.isInteger(dimensions) || dimensions < 0) return null;
+    return { popSlots: dimensions, pushSlots: 1, essential: true };
   }
 
-  if (op === 'lcmp') {
-    return { popSlots: 4, pushSlots: 1 };
-  }
-  if (op === 'fcmpl' || op === 'fcmpg') {
-    return { popSlots: 2, pushSlots: 1 };
-  }
-  if (op === 'dcmpl' || op === 'dcmpg') {
-    return { popSlots: 4, pushSlots: 1 };
+  if (op === 'invokedynamic') {
+    if (!instruction || !instruction.arg || !instruction.arg.nameAndType) return null;
+    const layout = getMethodDescriptorLayout(instruction.arg.nameAndType.descriptor);
+    if (!layout) return null;
+    return { popSlots: layout.popSlots, pushSlots: layout.returnWidth, essential: true };
   }
 
-  for (const prefix of NUMERIC_PREFIXES) {
-    for (const suffix of BINARY_SUFFIXES) {
-      if (op === `${prefix}${suffix}`) {
-        const width = getTypeWidth(prefix);
-        const rightWidth =
-          suffix === 'shl' || suffix === 'shr' || suffix === 'ushr'
-            ? 1
-            : width;
-        const popSlots = width + rightWidth;
-        return { popSlots, pushSlots: width };
-      }
+  for (const prefix of LOAD_PREFIXES) {
+    if (op.startsWith(`${prefix}_`)) {
+      return { popSlots: 0, pushSlots: getTypeWidth(prefix[0]) };
     }
   }
-
-  const convMatch = op.match(/^([ilfd])2([ilfdbcs])/);
-  if (convMatch) {
-    const [, from, to] = convMatch;
-    return { popSlots: getTypeWidth(from), pushSlots: getTypeWidth(to) };
+  for (const prefix of CONST_PREFIXES) {
+    if (op.startsWith(`${prefix}_`)) {
+      return { popSlots: 0, pushSlots: getConstWidth(op) };
+    }
   }
-
-  if (op === 'nop') {
-    return { popSlots: 0, pushSlots: 0 };
+  for (const prefix of STORE_PREFIXES) {
+    if (op.startsWith(`${prefix}_`)) {
+      return { popSlots: getTypeWidth(prefix[0]), pushSlots: 0, essential: true };
+    }
   }
-
   return null;
 }
 
@@ -440,13 +377,16 @@ function parseLocalOperation(normalized, original) {
     return null;
   }
   const { op } = normalized;
-  if (op.includes('_')) {
-    const [base, suffix] = op.split('_');
+  const short = LOCAL_SHORT_OPS[op];
+  if (short !== undefined) return short;
+  const underscore = op.indexOf('_');
+  if (underscore >= 0) {
+    const suffix = op.slice(underscore + 1);
     const index = Number.parseInt(suffix, 10);
     if (!Number.isInteger(index)) {
       return null;
     }
-    return { base, index };
+    return { base: op.slice(0, underscore), index };
   }
   if (original && typeof original === 'object' && original.arg !== undefined) {
     const index = Number.parseInt(original.arg, 10);
